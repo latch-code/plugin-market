@@ -1,9 +1,13 @@
+import type { PanelNode, SessionPanelProps, UiPanelBlock } from '@latch/plugin-sdk'
+
+type ListBlock = Extract<UiPanelBlock, { type: 'list' }>
+
 /** A standalone ESM component. React and controls come from the workbench; no second React runtime is bundled. */
-export default function ReleaseChecklist({ react, ui, session, canCompose, compose, readData }) {
+export default function ReleaseChecklist({ react, ui, session, canCompose, compose, readData }: SessionPanelProps): PanelNode {
   const { createElement: h, useEffect, useState } = react
   const { Button, Checkbox, TextAreaField, InlineNotice, Loading, StatusPill } = ui
-  const [checks, setChecks] = useState(null)
-  const [done, setDone] = useState([])
+  const [checks, setChecks] = useState<string[] | null>(null)
+  const [done, setDone] = useState<number[]>([])
   const [notes, setNotes] = useState('')
   const [error, setError] = useState(false)
   const [retry, setRetry] = useState(0)
@@ -13,7 +17,7 @@ export default function ReleaseChecklist({ react, ui, session, canCompose, compo
     readData('criteria', controller.signal)
       .then(({ panel }) => {
         if (controller.signal.aborted) return
-        const items = panel.blocks.find(block => block.type === 'list')?.items
+        const items = panel.blocks.find((block): block is ListBlock => block.type === 'list')?.items
         if (!Array.isArray(items)) throw new Error('Missing criteria')
         setChecks(items)
       })

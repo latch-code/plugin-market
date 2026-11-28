@@ -18,7 +18,15 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
-      - name: Build the catalog and bundles
-        run: node scripts/build.mjs
-      - name: Check the READMEs and plugin folders
-        run: node scripts/check.mjs
+      - name: Install from the lockfile without package scripts
+        run: npm ci --ignore-scripts
+      - name: Build lib/ from the sources
+        run: npm run build
+      - name: Committed lib/ matches the build
+        run: git status --porcelain && test -z "$(git status --porcelain)"
+      - name: Type-check
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Check the plugins, catalog and READMEs
+        run: npm run check

@@ -1,0 +1,7 @@
+{
+  "name": "latch-plugin-shift-handoff",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT"
+}

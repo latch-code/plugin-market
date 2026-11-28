@@ -1,0 +1,7 @@
+{
+  "name": "latch-plugin-context-insights",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT"
+}

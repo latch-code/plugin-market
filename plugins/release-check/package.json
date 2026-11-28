@@ -1,0 +1,7 @@
+{
+  "name": "latch-plugin-release-check",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT"
+}
