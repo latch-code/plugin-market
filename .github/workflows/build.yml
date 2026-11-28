@@ -24,9 +24,5 @@ jobs:
         run: npm run build
       - name: Committed lib/ matches the build
         run: git status --porcelain && test -z "$(git status --porcelain)"
-      - name: Type-check
-        run: npm run typecheck
-      - name: Test
-        run: npm test
-      - name: Check the plugins, catalog and READMEs
+      - name: Type-check, test, and check the plugins, catalog and READMEs
         run: npm run check

@@ -1,5 +1,6 @@
-// `npm run build`: bundles each plugin's src/<name>.ts into the lib/<name>.mjs its manifest names. lib/ is committed:
-// it is what Latch reads from this repository, and `npm run check` fails when it differs from a fresh build.
+// `npm run build`: bundles each plugin's <name>.ts (in src/, host/ or service/) into the lib/<name>.mjs its manifest
+// names. lib/ is committed: it is what Latch reads from this repository, and `npm run check` fails when it differs from
+// a fresh build.
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { build } from 'esbuild'
@@ -14,7 +15,7 @@ export interface Output {
 /** The plugin's built modules, in memory. The same options every time, so the bytes depend only on the sources. */
 export async function bundle(plugin: Plugin): Promise<Output[]> {
   const outputs: Output[] = []
-  for (const entry of buildEntries(plugin.manifest)) {
+  for (const entry of buildEntries(plugin.manifest, plugin.directory)) {
     const result = await build({
       absWorkingDir: plugin.directory,
       entryPoints: [entry.source],

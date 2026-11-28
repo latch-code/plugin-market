@@ -15,8 +15,8 @@ const LISTING_FIELDS = ['name', 'kind', 'summary', 'use', 'agent', 'access']
 const ENTRY_FIELDS = ['id', 'folder', 'manifest', 'files', 'facets', 'en', 'zh']
 /** The page source kinds Latch reads from a page package's src/ (the Host's PAGE_FILE). */
 const PAGE_FILE = /\.(?:tsx?|js|css|png|webp)$/u
-/** Not shipped, but part of a plugin's project: its sources and tests are built and run here. */
-const PROJECT_FILE = /^(?:package\.json|src\/[a-z0-9/-]+\.ts|test\/[a-z0-9-]+\.test\.ts)$/u
+/** Not shipped, but part of a plugin's project: its sources and tests are built, type-checked and run here. */
+const PROJECT_FILE = /^(?:package\.json|tsconfig\.json|src\/latch-plugin\.d\.ts|(?:src|host|service)\/[a-z0-9/-]+\.ts|test\/[a-z0-9-]+\.test\.ts)$/u
 /** Never read: installed packages, `npm run pack` output and the Git directory. */
 const SKIP = new Set(['.git', 'node_modules', 'releases'])
 const IGNORED = new Set(['.DS_Store'])
@@ -81,8 +81,10 @@ function checkEntry(entry: CatalogEntry, manifest: Manifest, plugin: Plugin): vo
 
 async function latchPluginCheck(plugin: Plugin): Promise<void> {
   try {
-    const { stdout } = await run(process.execPath, [CLI, 'check', plugin.directory])
+    const { stdout, stderr } = await run(process.execPath, [CLI, 'check', plugin.directory])
     console.log(stdout.trim())
+    // A passing check still warns on standard error, for example when src/latch-plugin.d.ts no longer matches the manifest.
+    if (stderr.trim()) console.error(stderr.trim())
   } catch (error) {
     const { stdout = '', stderr = '' } = error as { stdout?: string; stderr?: string }
     problems.push(`${plugin.entry.id}: latch-plugin check failed\n${`${stdout}${stderr}`.trim()}`)
@@ -95,7 +97,7 @@ async function checkLib(plugin: Plugin): Promise<void> {
   const lib = join(plugin.directory, 'lib')
   const present: string[] = []
   if (existsSync(lib)) walk(lib, path => present.push(posix(relative(plugin.directory, path))))
-  for (const path of present) if (!built.has(path)) problems.push(`${plugin.entry.id}: ${path} is not built from src/; delete it`)
+  for (const path of present) if (!built.has(path)) problems.push(`${plugin.entry.id}: ${path} is not built from the sources; delete it`)
   for (const [path, contents] of built) {
     const file = join(plugin.directory, path)
     if (!existsSync(file) || !readFileSync(file).equals(contents)) problems.push(`${plugin.entry.id}: ${path} is out of date; run npm run build`)
@@ -134,14 +136,19 @@ for (const readme of ['README.md', 'README.zh-CN.md']) {
 }
 
 // Everything under plugins/ belongs to a catalog plugin: it ships in the bundle or is part of the plugin's project.
+// `npm run typecheck` reads each plugin's own tsconfig.json, so a plugin with TypeScript sources or tests needs one.
+const untyped = new Set<string>()
 walk(join(root, 'plugins'), path => {
   const file = posix(relative(root, path))
   const plugin = all.find(item => file.startsWith(`${item.entry.folder}/`))
   if (!plugin) return void problems.push(`${file} is not in a catalog plugin folder`)
   const inside = file.slice(plugin.entry.folder.length + 1)
-  if (inside !== plugin.entry.manifest && !plugin.entry.files.includes(inside) && !PROJECT_FILE.test(inside))
-    problems.push(`${file} is neither shipped in ${plugin.entry.id} nor a source, test or package.json`)
+  const shipped = inside === plugin.entry.manifest || plugin.entry.files.includes(inside)
+  if (!shipped && !PROJECT_FILE.test(inside))
+    problems.push(`${file} is neither shipped in ${plugin.entry.id} nor a source, test, package.json or tsconfig.json`)
+  if (!shipped && /\.tsx?$/u.test(inside) && !existsSync(join(plugin.directory, 'tsconfig.json'))) untyped.add(plugin.entry.id)
 })
+for (const id of untyped) problems.push(`${id}: has TypeScript sources or tests but no tsconfig.json for npm run typecheck`)
 
 // The catalog name is spelled one way everywhere.
 walk(root, path => {
