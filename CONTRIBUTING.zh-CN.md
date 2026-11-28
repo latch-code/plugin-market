@@ -8,21 +8,69 @@
 
 ## 包结构
 
-每个插件放在 `plugins/<id>/`：一份声明、它交付的文件和工程文件。`package.json` 是私有的，名为 `latch-plugin-<id>`，`version` 与声明相同。Host 模块和面板用 TypeScript 写在 `src/<name>.ts`，类型来自 `@latch/plugin-sdk`，`npm run build` 把每个模块打包成声明指向的 `lib/<name>.mjs`。`lib/` 要提交，因为 Latch 从本仓库读取它。测试是 `test/*.test.ts`，由 Node 的类型剥离运行，所以源码只用可擦除的 TypeScript 语法，导入路径写 `.ts`。
+每个插件放在 `plugins/<id>/`：一份声明、它交付的文件和工程文件。`package.json` 是私有的，名为 `latch-plugin-<id>`，`version` 与声明相同；脚本与工具链在根 `package.json`。Host 模块、服务脚本和面板用 TypeScript 写成 `src/`、`host/` 或 `service/` 中的 `<name>.ts`，类型来自 `@latch/plugin-sdk`，`npm run build` 把每个模块打包成声明指向的 `lib/<name>.mjs`。`lib/` 要提交，因为 Latch 从本仓库读取它。含 TypeScript 的插件有自己的 `tsconfig.json`，通常继承根目录的 `tsconfig.base.json`，`npm run typecheck` 把每一份作为独立的程序检查。测试是 `test/*.test.ts`，由 Node 的类型剥离运行，所以源码只用可擦除的 TypeScript 语法，导入路径写 `.ts`。
 
 | 声明 | 用于 | 内容 |
 | --- | --- | --- |
-| `latch-plugin.json` | 技能、工具、会话面板、Host 模块 | `formatVersion` 1，含 `id`、`name`、`version`、`description`，以及 `host`、`config`、`skills`、`panels`、`dataPanels` 中的任意几项。`formatVersion` 2 另可带 `apps` 和 `requires.appSdk`。 |
+| `latch-plugin.json` | 技能、工具、会话面板、Host 模块 | `formatVersion` 1，含 `id`、`name`、`version`、`description`，以及 `host`、`config`、`settings`、`skills`、`panels`、`dataPanels`、`services`、`harnesses`、`modelServices` 中的任意几项。`formatVersion` 2 另可带 `apps` 和 `requires.appSdk`。 |
 | `latch-app.json` | 隔离的应用页面 | `formatVersion` 2，`apps` 至少一项，不含 `host` 或 `panels`。 |
 
 | 贡献 | 入口 | 说明 | 示例 |
 | --- | --- | --- | --- |
 | 技能 | `skills[].file` 中的 `.md` 或 `.txt` | 不超过 32,000 字节。是模型可见的指令，不是脚本。 | [shift-handoff](plugins/shift-handoff/) |
-| Host 模块与工具 | `host` 中的 `lib/<name>.mjs`，由 `src/<name>.ts` 构建 | 默认导出 `defineHostModule({ activate(context, config) })`，以 Host 的权限运行。`config` 由模块自己校验。 | [release-review](plugins/release-review/) |
+| Host 模块与工具 | `host` 中的 `lib/<name>.mjs`，由 `src/<name>.ts` 或 `host/<name>.ts` 构建 | 默认导出 `defineHostModule({ activate(context, config) })`，以 Host 的权限运行。`config` 由模块自己校验。 | [release-review](plugins/release-review/) |
 | 会话面板 | `panels[].entry` 中的 `lib/<name>.mjs`，由 `src/<name>.ts` 构建 | 默认导出函数组件，props 类型为 `SessionPanelProps`，使用传入的 `react` 与 `ui`。声明 `context: true` 并用 `ContextPanelProps` 才会收到上下文统计。不超过 1 MB。 | [release-review](plugins/release-review/)、[context-insights](plugins/context-insights/) |
-| 应用页面 | `apps[].entry` 中的 `.ts`、`.tsx` 或预先构建的 `.js` | Latch 在沙箱中构建 TypeScript 页面，所以交付的是 `src/` 下的源码，本仓库不构建也不做类型检查。声明页面用到的每项能力。 | [release-check](plugins/release-check/) |
+| 应用页面 | `apps[].entry` 中的 `.ts`、`.tsx` 或预先构建的 `.js` | Latch 在沙箱中构建 TypeScript 页面，所以交付的是 `src/` 下的源码，本仓库不构建它们，但按页面类型做类型检查（见下文）。声明页面用到的每项能力。 | [release-check](plugins/release-check/) |
 
 声明是严格校验的：未知字段或未知能力会让整个包无效。一个包最多 128 个文件，单文件 1 MB，声明 64 KiB，总计 8 MiB。Latch 不为 Host 模块和面板安装依赖，也不编译 JSX 或 TypeScript：构建把模块导入的一切打包进去，只交付 `lib/`。格式 2 的插件名称与页面标题不能含「」『』、冒号或换行。
+
+## 新建插件
+
+`latch-plugin init` 按模板生成插件工程。`latch-plugin init <目录> --workspace` 新建一个与本仓库结构相同的仓库；在本仓库里不加 `--workspace`，生成到新的空目录 `plugins/<id>/`：
+
+```sh
+npx latch-plugin init plugins/<id> --template basic   # 或 settings-page、model-service、cli-harness
+```
+
+| 模板 | 生成什么 |
+| --- | --- |
+| `basic` | 格式 1：`src/host.ts` 注册一个工具，`SKILL.md` 是一份技能。 |
+| `settings-page` | 格式 2：`host/host.ts` 读取插件设置并注册 `view` 方法；`src/settings.tsx` 是带 `plugin.methods` 与 `plugin.settings` 的设置页。 |
+| `model-service` | 格式 1：托管服务 `service/server.ts`，由 Latch 传入端口和令牌文件启动，提供 OpenAI 兼容的 `/v1`。 |
+| `cli-harness` | 格式 2：`harnesses` 提供一个本机 ACP 命令；`status` 方法用 `context.findCommand` 找它，设置页显示它并打开登录。 |
+
+生成的是独立工程，首次构建前按本仓库调整：
+
+1. 删除它的 `.gitignore`（它忽略 `lib/`，而这里要提交 `lib/`）和 `README.md`（插件由目录清单介绍和 README 表格说明）。
+2. 删除它 `package.json` 中的 `scripts` 与 `devDependencies`，使用根目录的。
+3. 添加目录清单条目，并在两份 README 表格中各加一行。
+4. 运行 `npm install --ignore-scripts`、`npm run build` 和 `npm run check`。
+
+它的 `tsconfig.json`、测试和生成的 `src/latch-plugin.d.ts` 保持原样。
+
+## 工具链
+
+`@latch/plugin-sdk` 有四个入口：
+
+| 导入 | 内容 |
+| --- | --- |
+| `@latch/plugin-sdk` | 插件、`PluginContext`、工具、面板、Provider 与 Harness Driver 的类型，以及 `definePlugin` 和 `defineHostModule`。 |
+| `@latch/plugin-sdk/page` | 只有声明：页面看到的 `@latch/app-sdk`，以及 `.css`、`.png`、`.webp` 导入。 |
+| `@latch/plugin-sdk/testing` | 测试 Host 模块用的 `createTestContext`。 |
+| `@latch/plugin-sdk/node` | `findCommand`、`runCommand`、`startLoopbackRelay` 和 `serveHealth`，只用 Node 自带模块，由构建打进插件。 |
+
+- **测试 Host 模块。** `createTestContext({ settings?, secrets?, config?, commands? })` 返回记录全部注册的 `PluginContext`（`tools`、`uiPanels`、`clientPanels`、`methods`、`skills`、`providers`、`harnesses` 等）。用 `await plugin.activate(context, context.config)` 激活，再断言注册了什么。`context.call(name, input, { local? })` 像 Host 那样调用注册的方法，输入与结果经 JSON 并有超时；`dispose()` 逆序运行清理。它不检查 Latch 的安全（设备 scope、审计、页面能力、限速），这些要在真正的 Latch 里试。见 [release-review 的测试](plugins/release-review/test/host.test.ts)。
+- **页面类型。** 页面入口第一行写 `/// <reference types="@latch/plugin-sdk/page" />`，插件的 `tsconfig.json` 设 `"jsx": "react-jsx"` 与 `"types": []`、包含 `src`，见 [release-check](plugins/release-check/)。React 的类型来自根目录的 `@types/react`。
+- **类型生成。** `npx latch-plugin types plugins/<id>` 按声明写 `src/latch-plugin.d.ts`：`settings` 的键与值类型（给 `context.settings.get` 与 `secret`），以及页面在 `plugin.methods` 中列出的方法名（给 `latch.plugin.call`）。提交这个文件，改了其中任何一项后重新运行；文件过期时 `latch-plugin check` 会提示。这里的插件都没有声明设置或方法，所以都没有这个文件。
+- **命令。** 在 Host 模块里用 `context.findCommand(name)` 按 Host 看到的 PATH 找程序；`/node` 的 `findCommand` 只看模块自己的进程。抛出普通的 `Error`：SDK 没有自己的错误类。
+
+Latch 还为插件提供以下能力，这里的插件目前都没有使用（见 [插件开发](https://github.com/latch-code/latch/blob/main/docs/PLUGIN-DEVELOPMENT.md) 与 [插件页面](https://github.com/latch-code/latch/blob/main/docs/APP-PAGES.md)）：
+
+- **设置。** 声明中的 `settings` 定义至多 32 个字段（`text`、`number`、`boolean`、`select`、`path` 或 `secret`），由人在「设置 › 插件 › 选项」中填写。Host 模块在 `activate` 里用 `context.settings.get(key)` 与 `context.settings.secret(key)` 读取，保存修改后 Host 再激活一次。秘密值不回到任何设备或页面。
+- **给自己页面的 Host 方法。** `context.registerMethod({ name, access, local, timeoutMs, run })` 注册的方法，插件的页面在 `plugin.methods` 能力中列出名字后用 `latch.plugin.call(name, input)` 调用。输入与结果都是 JSON。
+- **在页面里管理自己的设置。** `plugin.settings` 能力让页面读取插件的设置与状态（`read`），另可修改普通设置（秘密与路径除外）、打开 Latch 自己的秘密或路径编辑框、重启插件的服务、打开登录（`write`）。
+- **设置页。** `placement: "settings"` 的页面显示在「设置 › 插件」中该插件详情的顶部，不列在应用中，每个插件至多一个。
+- **安装时接好。** 声明提供的模型服务（`modelServices`、`services[].offers`）与 Harness（`harnesses`）在应用插件时一起接好，只需在 Mac 上确认一次，确认单逐项列出。
 
 ## 目录清单条目
 
@@ -58,7 +106,7 @@ Latch 读取源码目录清单时忽略 `facets`、`en` 和 `zh`；它们由 `np
 
 - [ ] 任何文件、文件名或介绍中都没有密钥、凭据、令牌或看起来像它们的文本。来源含疑似密钥的文本或文件名时 Latch 会拒绝；`npm run check` 经 `latch-plugin check` 做这项扫描，但只认识常见格式，请自行检查。
 - [ ] 只有普通文件，没有符号链接或硬链接。`latch-plugin check` 和 Latch 都会拒绝它们。
-- [ ] 没有运行时依赖和安装步骤。插件只导入 `@latch/plugin-sdk` 与自己 `src/` 中的文件，构建出的 `.mjs` 自包含。
+- [ ] 没有运行时依赖和安装步骤。插件只导入 `@latch/plugin-sdk`（及其 `/node` 入口）与自己的源码文件，构建出的 `.mjs` 自包含。
 - [ ] Host 模块或面板不联网、不访问文件系统、不启动进程，除非介绍的 `access` 写明。
 - [ ] 不用 `eval`、`new Function`、`innerHTML` 或 `dangerouslySetInnerHTML`，不可信文本按文本渲染。
 - [ ] 应用页面只申请用到的最窄能力和存储范围。
@@ -73,16 +121,16 @@ Latch 读取源码目录清单时忽略 `facets`、`en` 和 `zh`；它们由 `np
 
 ```sh
 npm ci --ignore-scripts
-npm run build       # 用 esbuild 把 src/*.ts 构建为 lib/*.mjs
-npm run typecheck   # 对每个插件的 src/、test/ 和 scripts/ 运行 tsc，应用页面除外
+npm run build       # 用 esbuild 把 src/、host/ 或 service/ 中的 *.ts 构建为 lib/*.mjs
+npm run typecheck   # 对 scripts/ 运行 tsc，再对每个插件的 tsconfig.json 运行
 npm test            # node --test plugins/*/test/*.test.ts
-npm run check       # 对每个插件运行 latch-plugin check，再检查本仓库的规则
+npm run check       # 先类型检查和测试，再对每个插件运行 latch-plugin check 并检查本仓库的规则
 npm run pack        # latch-plugin pack 到 plugins/<id>/releases/（Git 忽略）
 ```
 
-插件违反 Latch 的规则、目录清单条目、README 行或插件文件对不上，或 `lib/` 与重新构建的结果不同时，`npm run check` 失败。CI 运行以上全部命令，构建改动了已提交的文件时也失败。
+类型检查或测试失败、插件违反 Latch 的规则、目录清单条目、README 行或插件文件对不上，或 `lib/` 与重新构建的结果不同时，`npm run check` 失败。CI 先构建，构建改动了已提交的文件时失败，再运行 `npm run check`。
 
-工具链来自 Latch 仓库，尚未发布到 npm：`vendor/` 存放在那里用 `pnpm build:plugin-sdk` 与 `pnpm build:plugin-cli` 构建的 tarball。根 `package.json` 中它们的两个 `devDependencies` 是发布后改用 npm 版本的唯一位置；改完运行 `npm install --ignore-scripts` 并删除 `vendor/`。`esbuild` 与 `typescript` 保持工具链固定的版本。
+工具链来自 Latch 仓库，尚未发布到 npm：`vendor/` 存放在那里用 `pnpm build:plugin-sdk` 与 `pnpm build:plugin-cli` 构建的 tarball。根 `package.json` 中它们的两个 `devDependencies` 是发布后改用 npm 版本的唯一位置；改完运行 `npm install --ignore-scripts` 并删除 `vendor/`。`esbuild`、`typescript`、`@types/react` 与 `@types/node` 保持工具链固定的版本。
 
 在装有 Latch 桌面端的测试 Mac 上试用：
 
@@ -94,7 +142,7 @@ npm run pack        # latch-plugin pack 到 plugins/<id>/releases/（Git 忽略�
 ## PR 检查清单
 
 - [ ] 源码、构建出的 `lib/`、声明和目录清单条目一起更新，声明与 `package.json` 的 `version` 已提高。
-- [ ] `npm run build`、`npm run typecheck`、`npm test` 和 `npm run check` 通过，新逻辑有测试。
+- [ ] `npm run build` 和 `npm run check` 通过，新逻辑有测试。
 - [ ] 两份 README 表格都列出插件及其版本、类型和访问范围。
 - [ ] `en` 与 `zh` 介绍内容一致。
 - [ ] 满足上面的安全要求。

@@ -34,18 +34,21 @@
 | 路径 | 内容 |
 | --- | --- |
 | `latch.catalog.json` | 源码目录清单：每个插件一项，写明目录、声明文件、交付文件、贡献类型及中英文介绍 |
-| `plugins/<id>/` | 一个插件：`latch-plugin.json` 或 `latch-app.json`、`package.json`、`src/` 中的 TypeScript 源码、`test/` 中的测试，以及声明指向的、构建在 `lib/` 中的模块 |
-| `scripts/` | `build`、`check` 与 `pack`，用 `npm run` 运行 |
+| `plugins/<id>/` | 一个插件：`latch-plugin.json` 或 `latch-app.json`、`package.json`、`tsconfig.json`、`src/` 中的 TypeScript 源码（Host 模块与服务也可在 `host/` 与 `service/`）、`test/` 中的测试，以及声明指向的、构建在 `lib/` 中的模块 |
+| `scripts/` | `build`、`typecheck`、`check` 与 `pack`，用 `npm run` 运行 |
+| `tsconfig.base.json` | 各插件的 `tsconfig.json` 继承的编译选项 |
 | `vendor/` | Latch 插件 SDK 与命令行的 tarball，发布到 npm 之前使用 |
 
 ```sh
 npm ci --ignore-scripts
 npm run build       # 每个插件的 src/*.ts → lib/*.mjs
-npm run typecheck
+npm run typecheck   # scripts/ 与每个插件的 tsconfig.json，含页面
 npm test
-npm run check       # 对每个插件运行 latch-plugin check，并核对目录清单、README 表格和 lib/ 是否最新
+npm run check       # 类型检查、测试，再对每个插件运行 latch-plugin check，并核对目录清单、README 表格和 lib/ 是否最新
 npm run pack        # plugins/<id>/releases/：.latch-plugin.json 插件包与 npm 包目录
 ```
+
+新建插件用 `npx latch-plugin init plugins/<id> --template basic|settings-page|model-service|cli-harness`；如何按本仓库调整、SDK 提供什么，见[贡献指南](CONTRIBUTING.zh-CN.md#新建插件)。
 
 ## 链接
 

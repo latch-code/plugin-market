@@ -34,18 +34,21 @@ For GitHub and local sources, choose **Preview release** on a plugin, then **Sav
 | Path | Contents |
 | --- | --- |
 | `latch.catalog.json` | Source catalog: one entry per plugin with its folder, manifest, shipped files, facets and English and Chinese listing |
-| `plugins/<id>/` | One plugin: `latch-plugin.json` or `latch-app.json`, `package.json`, TypeScript sources in `src/`, tests in `test/`, and the built modules in `lib/` that the manifest names |
-| `scripts/` | `build`, `check` and `pack`, run with `npm run` |
+| `plugins/<id>/` | One plugin: `latch-plugin.json` or `latch-app.json`, `package.json`, `tsconfig.json`, TypeScript sources in `src/` (Host modules and services can also be in `host/` and `service/`), tests in `test/`, and the built modules in `lib/` that the manifest names |
+| `scripts/` | `build`, `typecheck`, `check` and `pack`, run with `npm run` |
+| `tsconfig.base.json` | The compiler options the plugins' `tsconfig.json` files extend |
 | `vendor/` | The Latch plugin SDK and CLI tarballs, until they are published to npm |
 
 ```sh
 npm ci --ignore-scripts
 npm run build       # src/*.ts → lib/*.mjs for every plugin
-npm run typecheck
+npm run typecheck   # scripts/ and each plugin's tsconfig.json, pages included
 npm test
-npm run check       # latch-plugin check on every plugin, the catalog, README tables and an up-to-date lib/
+npm run check       # typecheck, test, then latch-plugin check on every plugin, the catalog, README tables and an up-to-date lib/
 npm run pack        # plugins/<id>/releases/: the .latch-plugin.json bundle and an npm package directory
 ```
+
+To start a plugin, `npx latch-plugin init plugins/<id> --template basic|settings-page|model-service|cli-harness`; [Contributing](CONTRIBUTING.md#start-a-plugin) says how to fit it to this repository and what the SDK offers.
 
 ## Links
 
