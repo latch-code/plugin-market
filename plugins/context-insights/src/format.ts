@@ -1,4 +1,4 @@
-import type { ContextPanelStep, SessionContext } from '@latch/plugin-sdk'
+import type { ContextPanelStep, SessionContext } from '@latch-code/plugin-sdk'
 import type { CategoryId, Copy } from './copy.ts'
 
 type Window = NonNullable<SessionContext['window']>

@@ -9,7 +9,7 @@ import { bundle } from './build.ts'
 import { CATALOG, declaredFiles, MANIFESTS, plugins, root, type CatalogEntry, type Manifest, type Plugin } from './catalog.ts'
 
 const run = promisify(execFile)
-const CLI = fileURLToPath(import.meta.resolve('@latch/plugin-cli/latch-plugin.mjs'))
+const CLI = fileURLToPath(import.meta.resolve('@latch-code/plugin-cli/latch-plugin.mjs'))
 const FACETS = ['skill', 'tool', 'panel', 'app']
 const LISTING_FIELDS = ['name', 'kind', 'summary', 'use', 'agent', 'access']
 const ENTRY_FIELDS = ['id', 'folder', 'manifest', 'files', 'facets', 'en', 'zh']

@@ -9,7 +9,7 @@ import type {
   PanelReact,
   PanelSetState,
   SessionContext,
-} from '@latch/plugin-sdk'
+} from '@latch-code/plugin-sdk'
 import { copy, type Copy, type Counted, type MessagePart } from './copy.ts'
 import {
   categoryParts,

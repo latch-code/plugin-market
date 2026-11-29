@@ -1,4 +1,4 @@
-import { defineHostModule } from '@latch/plugin-sdk'
+import { defineHostModule } from '@latch-code/plugin-sdk'
 import { configuredChecks, MAX_CHECKS, MAX_LABEL, summary, suppliedChecks } from './checks.ts'
 
 export default defineHostModule({

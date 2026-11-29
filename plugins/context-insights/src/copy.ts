@@ -1,4 +1,4 @@
-import type { ContextPanelEvent, ContextPanelToolContribution, SessionContext } from '@latch/plugin-sdk'
+import type { ContextPanelEvent, ContextPanelToolContribution, SessionContext } from '@latch-code/plugin-sdk'
 
 type Breakdown = NonNullable<NonNullable<SessionContext['window']>['breakdown']>
 /** A window category's stable SDK ID. */

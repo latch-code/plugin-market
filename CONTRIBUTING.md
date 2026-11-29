@@ -8,7 +8,7 @@ This repository holds official plugins that the Latch authors maintain. To publi
 
 ## Package layout
 
-Each plugin lives in `plugins/<id>/`: one manifest, the files it ships, and its project files. `package.json` is private, named `latch-plugin-<id>`, with the manifest's `version`; the root `package.json` holds the scripts and the toolchain. Host modules, service scripts and panels are written in TypeScript as `<name>.ts` in `src/`, `host/` or `service/`, typed with `@latch/plugin-sdk`, and `npm run build` bundles each into the `lib/<name>.mjs` the manifest names. `lib/` is committed, since Latch reads it from this repository. A plugin with TypeScript has its own `tsconfig.json`, usually extending the root `tsconfig.base.json`, and `npm run typecheck` checks each one as a separate program. Tests are `test/*.test.ts`, run by Node's type stripping, so sources use only erasable TypeScript and `.ts` import paths.
+Each plugin lives in `plugins/<id>/`: one manifest, the files it ships, and its project files. `package.json` is private, named `latch-plugin-<id>`, with the manifest's `version`; the root `package.json` holds the scripts and the toolchain. Host modules, service scripts and panels are written in TypeScript as `<name>.ts` in `src/`, `host/` or `service/`, typed with `@latch-code/plugin-sdk`, and `npm run build` bundles each into the `lib/<name>.mjs` the manifest names. `lib/` is committed, since Latch reads it from this repository. A plugin with TypeScript has its own `tsconfig.json`, usually extending the root `tsconfig.base.json`, and `npm run typecheck` checks each one as a separate program. Tests are `test/*.test.ts`, run by Node's type stripping, so sources use only erasable TypeScript and `.ts` import paths.
 
 | Manifest | Use for | Contents |
 | --- | --- | --- |
@@ -50,17 +50,17 @@ Its `tsconfig.json`, tests and generated `src/latch-plugin.d.ts` stay as written
 
 ## The toolkit
 
-`@latch/plugin-sdk` has four entry points:
+`@latch-code/plugin-sdk` has four entry points:
 
 | Import | Contents |
 | --- | --- |
-| `@latch/plugin-sdk` | Types for plugins, `PluginContext`, tools, panels, providers and Harness drivers, with `definePlugin` and `defineHostModule`. |
-| `@latch/plugin-sdk/page` | Declarations only: the `@latch/app-sdk` a page sees, and `.css`, `.png` and `.webp` imports. |
-| `@latch/plugin-sdk/testing` | `createTestContext` for testing a Host module. |
-| `@latch/plugin-sdk/node` | `findCommand`, `runCommand`, `startLoopbackRelay` and `serveHealth`, using only Node's built-in modules and bundled into the plugin by the build. |
+| `@latch-code/plugin-sdk` | Types for plugins, `PluginContext`, tools, panels, providers and Harness drivers, with `definePlugin` and `defineHostModule`. |
+| `@latch-code/plugin-sdk/page` | Declarations only: the `@latch-code/app-sdk` a page sees, and `.css`, `.png` and `.webp` imports. |
+| `@latch-code/plugin-sdk/testing` | `createTestContext` for testing a Host module. |
+| `@latch-code/plugin-sdk/node` | `findCommand`, `runCommand`, `startLoopbackRelay` and `serveHealth`, using only Node's built-in modules and bundled into the plugin by the build. |
 
 - **Testing a Host module.** `createTestContext({ settings?, secrets?, config?, commands? })` returns a `PluginContext` that records every registration (`tools`, `uiPanels`, `clientPanels`, `methods`, `skills`, `providers`, `harnesses` and the rest). Activate with `await plugin.activate(context, context.config)` and assert on what it registered. `context.call(name, input, { local? })` runs a registered method the way the Host does, with JSON input and result and its timeout, and `dispose()` runs the cleanups in reverse. It checks none of Latch's security (device scopes, audit, page capabilities, rate limits), so try those in a real Latch. See [release-review's tests](plugins/release-review/test/host.test.ts).
-- **Page types.** A page's entry starts with `/// <reference types="@latch/plugin-sdk/page" />`, and the plugin's `tsconfig.json` sets `"jsx": "react-jsx"` and `"types": []` and includes `src`, as in [release-check](plugins/release-check/). React's types come from the root's `@types/react`.
+- **Page types.** A page's entry starts with `/// <reference types="@latch-code/plugin-sdk/page" />`, and the plugin's `tsconfig.json` sets `"jsx": "react-jsx"` and `"types": []` and includes `src`, as in [release-check](plugins/release-check/). React's types come from the root's `@types/react`.
 - **Generated types.** `npx latch-plugin types plugins/<id>` writes `src/latch-plugin.d.ts` from the manifest: the keys and value types of its `settings` for `context.settings.get` and `secret`, and the method names its pages list in `plugin.methods` for `latch.plugin.call`. Commit it and run it again after changing either; `latch-plugin check` warns when it is stale. None of the plugins here declares settings or methods, so none has the file.
 - **Commands.** In a Host module, `context.findCommand(name)` finds a program on the PATH the Host sees. `findCommand` from `/node` only sees the module's own process. Throw plain `Error`s: the SDK has no error class of its own.
 
@@ -106,7 +106,7 @@ A pull request is accepted only when every item holds:
 
 - [ ] No secrets, credentials, tokens or text that looks like them, in any file, file name or listing. Latch refuses a source that contains secret-looking text or file names. `npm run check` runs that scan through `latch-plugin check`, but it only knows common formats, so check your files yourself.
 - [ ] Only regular files. No symbolic or hard links. `latch-plugin check` and Latch both refuse them.
-- [ ] No runtime dependencies or install steps. A plugin imports only `@latch/plugin-sdk` (and its `/node` entry) and its own source files, and the built `.mjs` is self-contained.
+- [ ] No runtime dependencies or install steps. A plugin imports only `@latch-code/plugin-sdk` (and its `/node` entry) and its own source files, and the built `.mjs` is self-contained.
 - [ ] No network, file system or process access in a Host module or panel unless the listing's `access` text states it.
 - [ ] No `eval`, `new Function`, `innerHTML` or `dangerouslySetInnerHTML`. Untrusted text is rendered as text.
 - [ ] App pages request the narrowest capabilities and storage scopes they use.

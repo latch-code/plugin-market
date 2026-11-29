@@ -8,7 +8,7 @@
 
 ## 包结构
 
-每个插件放在 `plugins/<id>/`：一份声明、它交付的文件和工程文件。`package.json` 是私有的，名为 `latch-plugin-<id>`，`version` 与声明相同；脚本与工具链在根 `package.json`。Host 模块、服务脚本和面板用 TypeScript 写成 `src/`、`host/` 或 `service/` 中的 `<name>.ts`，类型来自 `@latch/plugin-sdk`，`npm run build` 把每个模块打包成声明指向的 `lib/<name>.mjs`。`lib/` 要提交，因为 Latch 从本仓库读取它。含 TypeScript 的插件有自己的 `tsconfig.json`，通常继承根目录的 `tsconfig.base.json`，`npm run typecheck` 把每一份作为独立的程序检查。测试是 `test/*.test.ts`，由 Node 的类型剥离运行，所以源码只用可擦除的 TypeScript 语法，导入路径写 `.ts`。
+每个插件放在 `plugins/<id>/`：一份声明、它交付的文件和工程文件。`package.json` 是私有的，名为 `latch-plugin-<id>`，`version` 与声明相同；脚本与工具链在根 `package.json`。Host 模块、服务脚本和面板用 TypeScript 写成 `src/`、`host/` 或 `service/` 中的 `<name>.ts`，类型来自 `@latch-code/plugin-sdk`，`npm run build` 把每个模块打包成声明指向的 `lib/<name>.mjs`。`lib/` 要提交，因为 Latch 从本仓库读取它。含 TypeScript 的插件有自己的 `tsconfig.json`，通常继承根目录的 `tsconfig.base.json`，`npm run typecheck` 把每一份作为独立的程序检查。测试是 `test/*.test.ts`，由 Node 的类型剥离运行，所以源码只用可擦除的 TypeScript 语法，导入路径写 `.ts`。
 
 | 声明 | 用于 | 内容 |
 | --- | --- | --- |
@@ -50,17 +50,17 @@ npx latch-plugin init plugins/<id> --template basic   # 或 settings-page、mode
 
 ## 工具链
 
-`@latch/plugin-sdk` 有四个入口：
+`@latch-code/plugin-sdk` 有四个入口：
 
 | 导入 | 内容 |
 | --- | --- |
-| `@latch/plugin-sdk` | 插件、`PluginContext`、工具、面板、Provider 与 Harness Driver 的类型，以及 `definePlugin` 和 `defineHostModule`。 |
-| `@latch/plugin-sdk/page` | 只有声明：页面看到的 `@latch/app-sdk`，以及 `.css`、`.png`、`.webp` 导入。 |
-| `@latch/plugin-sdk/testing` | 测试 Host 模块用的 `createTestContext`。 |
-| `@latch/plugin-sdk/node` | `findCommand`、`runCommand`、`startLoopbackRelay` 和 `serveHealth`，只用 Node 自带模块，由构建打进插件。 |
+| `@latch-code/plugin-sdk` | 插件、`PluginContext`、工具、面板、Provider 与 Harness Driver 的类型，以及 `definePlugin` 和 `defineHostModule`。 |
+| `@latch-code/plugin-sdk/page` | 只有声明：页面看到的 `@latch-code/app-sdk`，以及 `.css`、`.png`、`.webp` 导入。 |
+| `@latch-code/plugin-sdk/testing` | 测试 Host 模块用的 `createTestContext`。 |
+| `@latch-code/plugin-sdk/node` | `findCommand`、`runCommand`、`startLoopbackRelay` 和 `serveHealth`，只用 Node 自带模块，由构建打进插件。 |
 
 - **测试 Host 模块。** `createTestContext({ settings?, secrets?, config?, commands? })` 返回记录全部注册的 `PluginContext`（`tools`、`uiPanels`、`clientPanels`、`methods`、`skills`、`providers`、`harnesses` 等）。用 `await plugin.activate(context, context.config)` 激活，再断言注册了什么。`context.call(name, input, { local? })` 像 Host 那样调用注册的方法，输入与结果经 JSON 并有超时；`dispose()` 逆序运行清理。它不检查 Latch 的安全（设备 scope、审计、页面能力、限速），这些要在真正的 Latch 里试。见 [release-review 的测试](plugins/release-review/test/host.test.ts)。
-- **页面类型。** 页面入口第一行写 `/// <reference types="@latch/plugin-sdk/page" />`，插件的 `tsconfig.json` 设 `"jsx": "react-jsx"` 与 `"types": []`、包含 `src`，见 [release-check](plugins/release-check/)。React 的类型来自根目录的 `@types/react`。
+- **页面类型。** 页面入口第一行写 `/// <reference types="@latch-code/plugin-sdk/page" />`，插件的 `tsconfig.json` 设 `"jsx": "react-jsx"` 与 `"types": []`、包含 `src`，见 [release-check](plugins/release-check/)。React 的类型来自根目录的 `@types/react`。
 - **类型生成。** `npx latch-plugin types plugins/<id>` 按声明写 `src/latch-plugin.d.ts`：`settings` 的键与值类型（给 `context.settings.get` 与 `secret`），以及页面在 `plugin.methods` 中列出的方法名（给 `latch.plugin.call`）。提交这个文件，改了其中任何一项后重新运行；文件过期时 `latch-plugin check` 会提示。这里的插件都没有声明设置或方法，所以都没有这个文件。
 - **命令。** 在 Host 模块里用 `context.findCommand(name)` 按 Host 看到的 PATH 找程序；`/node` 的 `findCommand` 只看模块自己的进程。抛出普通的 `Error`：SDK 没有自己的错误类。
 
@@ -106,7 +106,7 @@ Latch 读取源码目录清单时忽略 `facets`、`en` 和 `zh`；它们由 `np
 
 - [ ] 任何文件、文件名或介绍中都没有密钥、凭据、令牌或看起来像它们的文本。来源含疑似密钥的文本或文件名时 Latch 会拒绝；`npm run check` 经 `latch-plugin check` 做这项扫描，但只认识常见格式，请自行检查。
 - [ ] 只有普通文件，没有符号链接或硬链接。`latch-plugin check` 和 Latch 都会拒绝它们。
-- [ ] 没有运行时依赖和安装步骤。插件只导入 `@latch/plugin-sdk`（及其 `/node` 入口）与自己的源码文件，构建出的 `.mjs` 自包含。
+- [ ] 没有运行时依赖和安装步骤。插件只导入 `@latch-code/plugin-sdk`（及其 `/node` 入口）与自己的源码文件，构建出的 `.mjs` 自包含。
 - [ ] Host 模块或面板不联网、不访问文件系统、不启动进程，除非介绍的 `access` 写明。
 - [ ] 不用 `eval`、`new Function`、`innerHTML` 或 `dangerouslySetInnerHTML`，不可信文本按文本渲染。
 - [ ] 应用页面只申请用到的最窄能力和存储范围。

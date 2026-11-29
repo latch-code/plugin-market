@@ -1,4 +1,4 @@
-import type { PanelNode, SessionPanelProps, UiPanelBlock } from '@latch/plugin-sdk'
+import type { PanelNode, SessionPanelProps, UiPanelBlock } from '@latch-code/plugin-sdk'
 
 type ListBlock = Extract<UiPanelBlock, { type: 'list' }>
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { ToolDefinition } from '@latch/plugin-sdk'
-import { createTestContext } from '@latch/plugin-sdk/testing'
+import type { ToolDefinition } from '@latch-code/plugin-sdk'
+import { createTestContext } from '@latch-code/plugin-sdk/testing'
 import plugin from '../src/host.ts'
 
 type ToolContext = Parameters<ToolDefinition['execute']>[1]
