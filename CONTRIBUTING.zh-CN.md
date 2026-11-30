@@ -130,7 +130,7 @@ npm run pack        # latch-plugin pack 到 plugins/<id>/releases/（Git 忽略�
 
 类型检查或测试失败、插件违反 Latch 的规则、目录清单条目、README 行或插件文件对不上，或 `lib/` 与重新构建的结果不同时，`npm run check` 失败。CI 先构建，构建改动了已提交的文件时失败，再运行 `npm run check`。
 
-工具链来自 Latch 仓库，尚未发布到 npm：`vendor/` 存放在那里用 `pnpm build:plugin-sdk` 与 `pnpm build:plugin-cli` 构建的 tarball。根 `package.json` 中它们的两个 `devDependencies` 是发布后改用 npm 版本的唯一位置；改完运行 `npm install --ignore-scripts` 并删除 `vendor/`。`esbuild`、`typescript`、`@types/react` 与 `@types/node` 保持工具链固定的版本。
+工具链是 npm 上的 `@latch-code/plugin-sdk` 与 `@latch-code/plugin-cli`，在根 `package.json` 的两个 `devDependencies` 固定为同一版本。换新版本时同时改这两项，运行 `npm install --ignore-scripts` 与 `npm run build`，把重新构建的 `lib/` 一起提交。`esbuild`、`typescript`、`@types/react` 与 `@types/node` 保持工具链固定的版本。
 
 在装有 Latch 桌面端的测试 Mac 上试用：
 

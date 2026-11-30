@@ -37,7 +37,6 @@
 | `plugins/<id>/` | 一个插件：`latch-plugin.json` 或 `latch-app.json`、`package.json`、`tsconfig.json`、`src/` 中的 TypeScript 源码（Host 模块与服务也可在 `host/` 与 `service/`）、`test/` 中的测试，以及声明指向的、构建在 `lib/` 中的模块 |
 | `scripts/` | `build`、`typecheck`、`check` 与 `pack`，用 `npm run` 运行 |
 | `tsconfig.base.json` | 各插件的 `tsconfig.json` 继承的编译选项 |
-| `vendor/` | Latch 插件 SDK 与命令行的 tarball，发布到 npm 之前使用 |
 
 ```sh
 npm ci --ignore-scripts

@@ -130,7 +130,7 @@ npm run pack        # latch-plugin pack into plugins/<id>/releases/ (ignored by 
 
 `npm run check` fails when a type check or test fails, when a plugin breaks Latch's rules, when a catalog entry, README row or plugin file is out of step, or when `lib/` differs from a fresh build. CI runs the build, fails when it changes a committed file, and then runs `npm run check`.
 
-The toolkit comes from the Latch repository and is not on npm yet: `vendor/` holds its tarballs, built there with `pnpm build:plugin-sdk` and `pnpm build:plugin-cli`. Their two `devDependencies` in the root `package.json` are the one place to switch to registry versions once they are published; run `npm install --ignore-scripts` afterwards and delete `vendor/`. `esbuild`, `typescript`, `@types/react` and `@types/node` stay at the versions the toolkit pins.
+The toolkit is `@latch-code/plugin-sdk` and `@latch-code/plugin-cli` from npm, pinned to one version in the two `devDependencies` of the root `package.json`. To move to a new release, change both, run `npm install --ignore-scripts` and `npm run build`, and commit the rebuilt `lib/` with it. `esbuild`, `typescript`, `@types/react` and `@types/node` stay at the versions the toolkit pins.
 
 To try a plugin, use a test Mac with the Latch desktop app:
 

@@ -18,8 +18,8 @@
     "pack": "node scripts/pack.ts"
   },
   "devDependencies": {
-    "@latch-code/plugin-cli": "file:vendor/latch-code-plugin-cli-0.1.0.tgz",
-    "@latch-code/plugin-sdk": "file:vendor/latch-code-plugin-sdk-0.1.0.tgz",
+    "@latch-code/plugin-cli": "0.1.0",
+    "@latch-code/plugin-sdk": "0.1.0",
     "@types/node": "22.20.5",
     "@types/react": "19.3.0",
     "esbuild": "0.28.2",

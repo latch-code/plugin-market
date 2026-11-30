@@ -37,7 +37,6 @@ For GitHub and local sources, choose **Preview release** on a plugin, then **Sav
 | `plugins/<id>/` | One plugin: `latch-plugin.json` or `latch-app.json`, `package.json`, `tsconfig.json`, TypeScript sources in `src/` (Host modules and services can also be in `host/` and `service/`), tests in `test/`, and the built modules in `lib/` that the manifest names |
 | `scripts/` | `build`, `typecheck`, `check` and `pack`, run with `npm run` |
 | `tsconfig.base.json` | The compiler options the plugins' `tsconfig.json` files extend |
-| `vendor/` | The Latch plugin SDK and CLI tarballs, until they are published to npm |
 
 ```sh
 npm ci --ignore-scripts
