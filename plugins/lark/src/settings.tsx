@@ -115,17 +115,17 @@ const SERVICE_STATES: Record<ServiceState, { label: string; tone: Tone }> = {
   stopped: { label: '已停止', tone: 'neutral' },
   'port-in-use': { label: '端口被占用', tone: 'warn' },
   failed: { label: '失败', tone: 'err' },
-  'waiting-login': { label: '等登录', tone: 'warn' },
-  'waiting-setting': { label: '等填写', tone: 'warn' },
+  'waiting-login': { label: '待登录', tone: 'warn' },
+  'waiting-setting': { label: '待配置', tone: 'warn' },
 }
 
 const BRIDGE_STATES: Record<string, string> = {
-  standby: '待机（开启总开关后自动为启用中的账号建立长连接）',
-  idle: '已开启总开关，等待至少一条启用路由',
-  connecting: '正在为各账号建立事件长连接…',
-  listening: '所有启用账号均已连上事件长连接，实时监听中',
-  partial: '部分账号正在监听，另有账号待登录或重连中',
-  restarting: '连接已断开，正在自动重连…',
+  standby: '待机中，开启总开关后自动建立事件长连接',
+  idle: '总开关已开，等待至少一条启用路由',
+  connecting: '正在建立飞书 / Lark 长连接…',
+  listening: '长连接已就绪，正在实时监听消息',
+  partial: '部分账号正在监听，另有账号待登录或重连',
+  restarting: '连接中断，正在自动重连…',
   'login-required': '启用的账号尚未完成机器人登录',
 }
 
@@ -214,9 +214,12 @@ const STYLES = `
 .lk-root {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--sp-12);
+  gap: var(--sp-16);
   width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
   min-width: 0;
+  overflow-x: hidden;
   color: var(--ink);
   font-size: var(--fs-ui);
   line-height: var(--lh-ui);
@@ -227,65 +230,65 @@ const STYLES = `
 .lk-root *::after {
   box-sizing: border-box;
 }
-.lk-hero {
+
+/* Top frameless header */
+.lk-header {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--sp-10);
   min-width: 0;
-  padding: var(--sp-16);
-  border: 1px solid var(--line);
-  border-radius: var(--r-12);
-  background: var(--raised);
 }
-.lk-hero-head {
+.lk-header-top {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: var(--sp-10);
+  gap: var(--sp-8) var(--sp-12);
   min-width: 0;
 }
-.lk-hero-title-wrap {
+.lk-header-lead {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--sp-4);
-  flex: 1;
+  flex: 1 1 220px;
   min-width: 0;
 }
-.lk-hero-title-row {
+.lk-title-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-8);
+  min-width: 0;
 }
-.lk-hero-title {
+.lk-title {
   margin: 0;
   font-size: var(--fs-heading);
   line-height: var(--lh-heading);
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--ink);
 }
-.lk-hero-sub {
+.lk-subtitle {
   margin: 0;
   color: var(--muted);
   font-size: var(--fs-caption);
   line-height: var(--lh-caption-para);
   overflow-wrap: anywhere;
 }
-.lk-hero-actions {
+.lk-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-6);
   flex-shrink: 0;
 }
-.lk-progress-track {
+.lk-progress {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--sp-6);
 }
 .lk-progress-seg {
-  height: 4px;
+  height: 3px;
   border-radius: var(--r-full);
   background: var(--line);
 }
@@ -295,52 +298,133 @@ const STYLES = `
 .lk-progress-seg[data-active='true'] {
   background: var(--amber);
 }
-.lk-boundaries {
+.lk-facts {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--sp-6);
+  align-items: center;
+  gap: var(--sp-4) var(--sp-10);
   margin: 0;
   padding: 0;
   list-style: none;
-}
-.lk-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-4);
-  padding: var(--sp-2) var(--sp-8);
-  border-radius: var(--r-4);
-  background: var(--tag);
-  color: var(--ink-2);
+  color: var(--muted);
   font-size: var(--fs-caption);
   line-height: var(--lh-caption);
 }
-.lk-steps {
+.lk-facts li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-6);
+}
+.lk-facts li::before {
+  content: '';
+  width: 3px;
+  height: 3px;
+  border-radius: var(--r-full);
+  background: var(--faint);
+}
+.lk-facts li:first-child::before {
+  display: none;
+}
+
+/* Native Latch sunken well & sections */
+.lk-section {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--sp-8);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.lk-step {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: var(--r-12);
-  background: var(--card);
-  overflow: hidden;
 }
-.lk-step[data-state='active'] {
-  border-color: var(--line-strong);
-  background: var(--raised);
-}
-.lk-step-head {
+.lk-section-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-8);
+  min-width: 0;
+}
+.lk-section-title {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+  font-weight: 500;
+}
+.lk-section-desc {
+  margin: calc(-1 * var(--sp-4)) 0 0;
+  color: var(--muted);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption-para);
+  overflow-wrap: anywhere;
+}
+.lk-well {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  border-radius: var(--r-12);
+  background: var(--sunken);
+  box-shadow: var(--sh-well);
+  overflow: hidden;
+}
+.lk-well-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.lk-well > * + *,
+.lk-well-list > * + * {
+  box-shadow: inset 0 1px 0 var(--line);
+}
+
+/* Metrics strip (3-up with hairlines) */
+.lk-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  min-width: 0;
+  border-radius: var(--r-12);
+  background: var(--sunken);
+  box-shadow: var(--sh-well);
+  overflow: hidden;
+}
+.lk-metric {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  min-width: 0;
+  padding: var(--sp-12) var(--sp-16);
+}
+.lk-metric + .lk-metric {
+  box-shadow: inset 1px 0 0 var(--line);
+}
+.lk-metric-label {
+  color: var(--muted);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+}
+.lk-metric-val {
+  color: var(--ink);
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Unified 4-step accordion inside a single well */
+.lk-step {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  background: transparent;
+}
+.lk-step[data-open='true'] {
+  background: var(--raised);
+}
+.lk-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-10);
   width: 100%;
   min-width: 0;
   padding: var(--sp-12) var(--sp-16);
@@ -358,21 +442,21 @@ const STYLES = `
   display: flex;
   align-items: center;
   gap: var(--sp-10);
-  min-width: 0;
   flex: 1;
+  min-width: 0;
 }
 .lk-step-num {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   border-radius: var(--r-full);
   border: 1px solid var(--line-strong);
   background: var(--surface);
-  color: var(--ink-2);
-  font-size: var(--fs-caption);
+  color: var(--muted);
+  font-size: 11px;
   line-height: 1;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -390,14 +474,14 @@ const STYLES = `
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 2px;
-  min-width: 0;
   flex: 1;
+  min-width: 0;
 }
 .lk-step-title {
   margin: 0;
   font-size: var(--fs-ui);
   line-height: var(--lh-ui);
-  font-weight: 600;
+  font-weight: 500;
   color: var(--ink);
 }
 .lk-step-desc {
@@ -407,20 +491,208 @@ const STYLES = `
   line-height: var(--lh-caption-para);
   overflow-wrap: anywhere;
 }
-.lk-step-status {
-  display: flex;
+.lk-step-end {
+  display: inline-flex;
   align-items: center;
-  gap: var(--sp-6);
+  gap: var(--sp-8);
   flex-shrink: 0;
+}
+.lk-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+.lk-step[data-open='true'] .lk-chevron {
+  transform: rotate(90deg);
 }
 .lk-step-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-12);
+  min-width: 0;
+  padding: var(--sp-12) var(--sp-16) var(--sp-16);
+  box-shadow: inset 0 1px 0 var(--line);
+}
+
+/* Recessed inner row container (hairline list, no nested card stack) */
+.lk-rows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-8);
+  background: var(--surface);
+  overflow: hidden;
+}
+.lk-rows > * + * {
+  box-shadow: inset 0 1px 0 var(--line);
+}
+.lk-row-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8) var(--sp-12);
+  min-width: 0;
+  padding: var(--sp-10) var(--sp-12);
+}
+.lk-row-pad {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-8);
+  min-width: 0;
+  padding: var(--sp-12) var(--sp-16);
+}
+.lk-row-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.lk-row-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-6);
+  min-width: 0;
+}
+.lk-row-title {
+  font-size: var(--fs-ui);
+  line-height: var(--lh-ui);
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.lk-row-sub {
+  color: var(--muted);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption-para);
+  overflow-wrap: anywhere;
+}
+.lk-row-warn {
+  color: var(--amber);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption-para);
+  overflow-wrap: anywhere;
+}
+
+/* Route row (clean 2-line layout, zero horizontal clipping) */
+.lk-route {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-6);
+  min-width: 0;
+  padding: var(--sp-12) var(--sp-16);
+}
+.lk-rows .lk-route {
+  padding: var(--sp-10) var(--sp-12);
+}
+.lk-route[data-disabled='true'] {
+  opacity: 0.62;
+}
+.lk-route-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: var(--sp-10);
   min-width: 0;
-  padding: var(--sp-12) var(--sp-16) var(--sp-14);
-  border-top: 1px solid var(--line);
 }
+.lk-route-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-6);
+  flex: 1;
+  min-width: 0;
+}
+.lk-account-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-ui);
+  font-weight: 500;
+  color: var(--ink);
+}
+.lk-account-id {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.lk-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--sp-6);
+  border-radius: var(--r-4);
+  background: var(--tag);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 16px;
+  flex-shrink: 0;
+}
+.lk-arrow {
+  color: var(--faint);
+  font-size: var(--fs-caption);
+  flex-shrink: 0;
+}
+.lk-route-agent {
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.lk-route-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-6) var(--sp-10);
+  min-width: 0;
+}
+.lk-route-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-6);
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--fs-caption);
+  line-height: var(--lh-caption);
+}
+.lk-route-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4);
+  flex-shrink: 0;
+}
+
+/* Inline subheader */
+.lk-subhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  min-width: 0;
+}
+.lk-inline-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  min-width: 0;
+}
+
+/* CLI command box */
 .lk-cmd {
   display: flex;
   flex-wrap: wrap;
@@ -434,6 +706,7 @@ const STYLES = `
   background: var(--surface);
 }
 .lk-cmd code {
+  flex: 1 1 200px;
   min-width: 0;
   font-family: var(--mono);
   font-size: var(--fs-code);
@@ -461,124 +734,21 @@ const STYLES = `
   color: var(--ink);
   overflow-wrap: anywhere;
 }
-.lk-list {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--sp-8);
-  min-width: 0;
-}
-.lk-padded-list {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--sp-8);
-  min-width: 0;
-  padding: var(--sp-12) var(--sp-16);
-}
-.lk-account-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-8);
-  min-width: 0;
-  padding: var(--sp-8) var(--sp-12);
-  border: 1px solid var(--line);
-  border-radius: var(--r-8);
-  background: var(--surface);
-}
-.lk-account-lead {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-6);
-  min-width: 0;
-  flex: 1;
-}
-.lk-mono {
-  font-family: var(--mono);
-  font-size: var(--fs-code);
-  font-weight: 600;
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-.lk-route-card {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--sp-8);
-  min-width: 0;
-  padding: var(--sp-10) var(--sp-12);
-  border: 1px solid var(--line);
-  border-radius: var(--r-8);
-  background: var(--surface);
-}
-.lk-route-card[data-disabled='true'] {
-  opacity: 0.68;
-}
-.lk-route-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-8);
-  min-width: 0;
-}
-.lk-route-flow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-6);
-  min-width: 0;
-  flex: 1;
-}
-.lk-arrow {
-  color: var(--muted);
-  font-size: var(--fs-caption);
-  flex-shrink: 0;
-}
-.lk-route-agent {
-  font-weight: 600;
-  color: var(--ink);
-  font-size: var(--fs-ui);
-  overflow-wrap: anywhere;
-}
-.lk-route-bottom {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-8);
-  min-width: 0;
-}
-.lk-route-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-6);
-  min-width: 0;
-  color: var(--muted);
-  font-size: var(--fs-caption);
-  line-height: var(--lh-caption);
-}
-.lk-route-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-6);
-  flex-shrink: 0;
-}
+
+/* Route editor */
 .lk-editor {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--sp-10);
+  gap: var(--sp-12);
   min-width: 0;
-  padding: var(--sp-12) var(--sp-14);
+  padding: var(--sp-14) var(--sp-16);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-12);
   background: var(--raised);
+  box-shadow: var(--sh-lift);
 }
 .lk-editor-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-8);
@@ -599,8 +769,8 @@ const STYLES = `
 .lk-field-label {
   font-size: var(--fs-caption);
   line-height: var(--lh-caption);
-  font-weight: 600;
-  color: var(--ink-2);
+  font-weight: 500;
+  color: var(--muted);
 }
 .lk-chips {
   display: flex;
@@ -611,7 +781,7 @@ const STYLES = `
 .lk-chip {
   display: inline-flex;
   align-items: center;
-  gap: var(--sp-4);
+  gap: var(--sp-6);
   max-width: 100%;
   padding: var(--sp-6) var(--sp-10);
   border: 1px solid var(--line);
@@ -622,7 +792,6 @@ const STYLES = `
   font-size: var(--fs-caption);
   line-height: var(--lh-caption);
   cursor: pointer;
-  overflow-wrap: anywhere;
   text-align: start;
 }
 .lk-chip:hover {
@@ -631,129 +800,145 @@ const STYLES = `
 .lk-chip[data-selected='true'] {
   border-color: var(--ink);
   background: var(--selected);
-  font-weight: 600;
+  font-weight: 500;
 }
 .lk-chip:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
-.lk-agent-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-8);
-  min-width: 0;
-  padding: var(--sp-10) var(--sp-12);
-  border: 1px solid var(--line);
-  border-radius: var(--r-8);
-  background: var(--surface);
-}
-.lk-agent-info {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 2px;
-  flex: 1;
-  min-width: 0;
-}
-.lk-agent-name {
-  font-weight: 600;
-  color: var(--ink);
-  font-size: var(--fs-ui);
-  line-height: var(--lh-ui);
-}
-.lk-agent-desc {
-  color: var(--muted);
-  font-size: var(--fs-caption);
-  line-height: var(--lh-caption);
-  overflow-wrap: anywhere;
-}
-.lk-inline-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-8);
-  min-width: 0;
-}
-.lk-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--sp-8);
-  padding: var(--sp-12) var(--sp-16) 0;
-}
-.lk-metric {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 2px;
-  min-width: 0;
-  padding: var(--sp-8) var(--sp-10);
-  border: 1px solid var(--line);
-  border-radius: var(--r-8);
-  background: var(--surface);
-}
-.lk-metric-label {
-  color: var(--muted);
-  font-size: var(--fs-caption);
-  line-height: var(--lh-caption);
-}
-.lk-metric-val {
-  color: var(--ink);
-  font-size: var(--fs-ui);
-  line-height: var(--lh-ui);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
+.lk-chip-name {
+  max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.lk-subfold {
+.lk-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--muted);
+  flex-shrink: 0;
+}
+.lk-dot[data-tone='ok'] {
+  background: var(--ink);
+}
+.lk-dot[data-tone='warn'] {
+  background: var(--amber);
+}
+
+/* Collapsible disclosure */
+.lk-fold {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--sp-8);
   min-width: 0;
-  padding: var(--sp-10) var(--sp-12);
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--r-8);
-  background: var(--surface);
 }
 .lk-fold-btn {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-8);
   width: 100%;
   min-width: 0;
-  padding: 0;
+  padding: var(--sp-4) 0;
   border: 0;
   background: transparent;
-  color: var(--ink);
+  color: var(--muted);
   font: inherit;
   font-size: var(--fs-caption);
-  font-weight: 600;
+  font-weight: 500;
   text-align: start;
   cursor: pointer;
 }
-.lk-fold-meta {
-  color: var(--muted);
-  font-weight: 400;
+.lk-fold-btn:hover {
+  color: var(--ink);
+}
+.lk-fold-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-10);
+  min-width: 0;
+}
+.lk-well-fold {
+  padding: var(--sp-10) var(--sp-16);
+}
+
+/* Calm Latch-native skeleton */
+.lk-skel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-12);
+  padding: var(--sp-14) var(--sp-16);
+}
+.lk-skel-lead {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-10);
+  flex: 1;
+  min-width: 0;
+}
+.lk-skel-lines {
+  display: grid;
+  gap: var(--sp-6);
+  flex: 1;
+  min-width: 0;
+}
+.lk-skel {
+  display: block;
+  border-radius: var(--r-4);
+  background: var(--hover);
+}
+.lk-skel-circle {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--r-full);
   flex-shrink: 0;
 }
+.lk-skel-line-lg {
+  width: min(180px, 55%);
+  height: 13px;
+}
+.lk-skel-line-sm {
+  width: min(300px, 85%);
+  height: 10px;
+}
+.lk-skel-pill {
+  width: 56px;
+  height: 20px;
+  border-radius: var(--r-full);
+  flex-shrink: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .lk-skel {
+    animation: lk-breathe 2.4s steps(4) infinite alternate;
+  }
+}
+@keyframes lk-breathe {
+  from { opacity: 1; }
+  to { opacity: 0.52; }
+}
+
 @media (max-width: 520px) {
-  .lk-hero,
   .lk-step-head,
   .lk-step-body,
-  .lk-padded-list {
+  .lk-route,
+  .lk-row-pad,
+  .lk-well-fold,
+  .lk-skel-row {
     padding-inline: var(--sp-12);
-  }
-  .lk-hero-head {
-    flex-direction: column;
-    align-items: stretch;
   }
   .lk-metrics {
     grid-template-columns: minmax(0, 1fr);
-    padding-inline: var(--sp-12);
+  }
+  .lk-metric + .lk-metric {
+    box-shadow: inset 0 1px 0 var(--line);
+  }
+  .lk-metric {
+    padding: var(--sp-10) var(--sp-12);
+  }
+  .lk-account-name {
+    max-width: 130px;
   }
 }
 `
@@ -762,10 +947,10 @@ function failure(cause: unknown): string {
   if (!(cause instanceof AppBridgeError)) return cause instanceof Error ? cause.message : '出错了'
   if (cause.code === 'preview') return '预览模式不连接本机服务，应用插件后即可使用。'
   if (cause.code === 'failed') return cause.message
-  if (cause.code === 'timeout') return '超时'
-  if (cause.code === 'offline') return '离线'
-  if (cause.code === 'rate-limited') return '太频繁'
-  if (cause.code === 'forbidden') return '仅限这台电脑操作'
+  if (cause.code === 'timeout') return '请求超时，请点刷新重试'
+  if (cause.code === 'offline') return '当前处于离线状态'
+  if (cause.code === 'rate-limited') return '操作过于频繁，请稍后再试'
+  if (cause.code === 'forbidden') return '此操作仅限这台 Mac 执行'
   return '出错了'
 }
 
@@ -805,6 +990,32 @@ function accountReadiness(item: Pick<ProfileInfo, 'botReady' | 'eventReady' | 'c
   if (item.scopesOk === false) return { label: '缺消息权限', tone: 'warn' }
   if (item.eventReady === false) return { label: '订阅未就绪', tone: 'warn' }
   return { label: '已就绪', tone: 'ok' }
+}
+
+/** Formats a bot/profile cleanly so raw `cli_...` App IDs do not bloat pills or overflow narrow panes. */
+function formatAccountParts(prof: ProfileInfo | undefined, rawProfile: string | undefined, multiProfile: boolean): { title: string; sub?: string } {
+  const bot = prof?.botName?.trim()
+  const name = rawProfile?.trim() || prof?.name?.trim()
+  if (bot) {
+    const showSub = Boolean(name && name !== bot && (multiProfile || !/^cli_/u.test(name)))
+    return showSub ? { title: bot, sub: name } : { title: bot }
+  }
+  return { title: name || '默认档案' }
+}
+
+function agentBlockHint(agent: AgentTarget | undefined): string | undefined {
+  if (!agent) return '目标个人 Agent 已被移除，请编辑路由改选其他 Agent。'
+  if (!agent.available) return '该 Agent 当前不可用，请先在「我的 Agent」检查它的模型或配置。'
+  if (!agent.canTrigger) return '本机安全策略已收紧为仅内置后台运行，可在「我的 Agent › 定时」放开，或改选其他 Agent。'
+  return undefined
+}
+
+function Chevron() {
+  return (
+    <svg className="lk-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
 }
 
 function CommandBox({ command, ui }: { command: string; ui: PageProps['ui'] }) {
@@ -849,27 +1060,65 @@ function CommandBox({ command, ui }: { command: string; ui: PageProps['ui'] }) {
   )
 }
 
-function MultiAccountGuide({ ui, defaultOpen = false }: { ui: PageProps['ui']; defaultOpen?: boolean }) {
+function MultiAccountGuide({ ui, defaultOpen = false, inWell = false }: { ui: PageProps['ui']; defaultOpen?: boolean; inWell?: boolean }) {
   const [open, setOpen] = useState(defaultOpen)
   return (
-    <div className="lk-subfold">
+    <div className={inWell ? 'lk-fold lk-well-fold' : 'lk-fold'}>
       <button type="button" className="lk-fold-btn" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-        <span>+ 一键扫码新建第二个 / 更多飞书或 Lark 机器人（支持国内版与国际版混用）</span>
-        <span className="lk-fold-meta">{open ? '收起' : '查看命令'}</span>
+        <span>+ 添加更多飞书 / Lark 机器人（支持国内版与国际版混用）</span>
+        <span>{open ? '收起' : '查看命令'}</span>
       </button>
       {open ? (
-        <div className="lk-list">
+        <div className="lk-fold-body">
           <ol className="lk-checklist">
             <li>
-              在终端运行下方官方命令，用飞书扫码即可<strong>自动建好新机器人并配好长连接事件订阅</strong>，且追加为独立档案不覆盖原有配置（国际版把 <code>--brand feishu</code> 改为 <code>--brand lark</code>）：
+              在终端运行下方官方命令，扫码即可自动创建新机器人并配置长连接订阅，追加为独立档案（国际版将 <code>--brand feishu</code> 改为 <code>--brand lark</code>）：
             </li>
           </ol>
           <CommandBox command={ADD_PROFILE_CMD} ui={ui} />
           <span className="lk-step-desc">
-            扫码确认后点上方「刷新检测」，新机器人名称与档案会自动出现在列表中，可直接绑定给任意个人 Agent。已有旧应用也可用 <code>lark-cli profile add</code> 导入。
+            扫码完成后点击右上角「刷新」，新机器人会自动出现在账号列表中。已有旧应用可用 <code>lark-cli profile add</code> 导入。
           </span>
         </div>
       ) : null}
+    </div>
+  )
+}
+
+function LoadingSkeleton({ ui }: { ui: PageProps['ui'] }) {
+  return (
+    <div className="lk-root" aria-busy="true" aria-label="正在检测飞书 / Lark 连接">
+      <style>{STYLES}</style>
+      <header className="lk-header">
+        <div className="lk-header-top">
+          <div className="lk-header-lead">
+            <div className="lk-title-row">
+              <h2 className="lk-title">飞书 / Lark 接入</h2>
+              <ui.Status tone="neutral">检测中</ui.Status>
+            </div>
+            <p className="lk-subtitle">正在读取本机 lark-cli 账号与路由配置…</p>
+          </div>
+          <div className="lk-actions">
+            <ui.Button size="sm" variant="ghost" loading disabled>
+              刷新
+            </ui.Button>
+          </div>
+        </div>
+      </header>
+      <div className="lk-well" aria-hidden="true">
+        {[0, 1, 2, 3].map(idx => (
+          <div key={idx} className="lk-skel-row">
+            <div className="lk-skel-lead">
+              <span className="lk-skel lk-skel-circle" />
+              <div className="lk-skel-lines">
+                <span className="lk-skel lk-skel-line-lg" />
+                <span className="lk-skel lk-skel-line-sm" />
+              </div>
+            </div>
+            <span className="lk-skel lk-skel-pill" />
+          </div>
+        ))}
+      </div>
     </div>
   )
 }
@@ -889,9 +1138,10 @@ function Settings({ latch, ui }: PageProps) {
   const [showSetup, setShowSetup] = useState<boolean>()
   const [manualStep, setManualStep] = useState<number | null>(null)
   const [draft, setDraft] = useState<RouteDraft | null>(null)
+  const [draftAdvanced, setDraftAdvanced] = useState(false)
   const [draftError, setDraftError] = useState('')
 
-  async function refresh() {
+  async function refresh(force = false) {
     setBusy(true)
     try {
       const saved = await latch.plugin.settings.get()
@@ -902,7 +1152,10 @@ function Settings({ latch, ui }: PageProps) {
         setError('')
         return
       }
-      const [own, plugin] = await Promise.all([latch.plugin.call<LarkStatus>('status'), latch.plugin.status()])
+      const [own, plugin] = await Promise.all([
+        latch.plugin.call<LarkStatus>('status', force ? { force: true } : undefined),
+        latch.plugin.status(),
+      ])
       setStatus(own)
       setPluginStatus(plugin)
       setError('')
@@ -914,7 +1167,7 @@ function Settings({ latch, ui }: PageProps) {
   }
 
   useEffect(() => {
-    void refresh()
+    void refresh(false)
   }, [])
 
   const service = pluginStatus?.services.find(item => item.id === SERVICE)
@@ -936,7 +1189,7 @@ function Settings({ latch, ui }: PageProps) {
       const next = await latch.plugin.settings.set(values, settings.revision)
       setSettings(next)
       setError('')
-      await refresh()
+      await refresh(false)
     } catch (cause) {
       setError(failure(cause))
     } finally {
@@ -977,11 +1230,11 @@ function Settings({ latch, ui }: PageProps) {
   function runGestureAction(action: Promise<unknown>) {
     if (preview) return
     action.then(
-      () => void refresh(),
+      () => void refresh(true),
       cause => {
         if (cause instanceof AppBridgeError && cause.code === 'forbidden') setElsewhere(true)
         else setError(failure(cause))
-        void refresh()
+        void refresh(true)
       },
     )
   }
@@ -996,14 +1249,14 @@ function Settings({ latch, ui }: PageProps) {
         ? { routeId: route.id, agentId: route.agentId, ...(route.profile ? { profile: route.profile } : {}) }
         : {}
       const result = await latch.plugin.call<{ sessionId: string; created: boolean }>('testTrigger', payload)
-      const who = route?.profile ? `（档案 ${route.profile}）` : ''
+      const who = route?.profile ? `（${formatAccountParts(profileByName.get(route.profile), route.profile, false).title}）` : ''
       setTestNotice(
         result.created
           ? `已创建测试话题会话${who}，请切到「我的 Agent」对应主页查看。`
           : `已续聊测试话题会话${who}，请切到「我的 Agent」对应主页查看。`,
       )
       setError('')
-      await refresh()
+      await refresh(false)
     } catch (cause) {
       setError(failure(cause))
     } finally {
@@ -1012,12 +1265,28 @@ function Settings({ latch, ui }: PageProps) {
   }
 
   if (!settings || !status || !pluginStatus) {
-    return error ? <ui.Notice tone="error">{error}</ui.Notice> : <ui.Loading label="正在检查飞书 / Lark 连接…" />
+    if (error) {
+      return (
+        <div className="lk-root">
+          <style>{STYLES}</style>
+          <ui.Notice tone="error" title="无法读取飞书 / Lark 状态">
+            {error}
+          </ui.Notice>
+          <div className="lk-actions">
+            <ui.Button size="sm" variant="outline" loading={busy} onClick={() => void refresh(true)}>
+              重新检测
+            </ui.Button>
+          </div>
+        </div>
+      )
+    }
+    return <LoadingSkeleton ui={ui} />
   }
 
   const inboundEnabled = boolSetting(settings, 'inboundEnabled')
   const routes = status.routes
   const profiles = status.profiles
+  const multiProfile = profiles.length > 1
   const agentsById = new Map(status.agents.map(agent => [agent.id, agent]))
   const workerByKey = new Map((status.bridge?.profiles ?? []).map(item => [item.profile ?? '', item]))
   const profileByName = new Map(profiles.map(item => [item.name, item]))
@@ -1065,6 +1334,7 @@ function Settings({ latch, ui }: PageProps) {
       ?? status?.agents[0]?.id
       ?? ''
     setDraftError('')
+    setDraftAdvanced(false)
     setDraft({
       name: '',
       profile: chosenProfile && knownNames.has(chosenProfile) ? chosenProfile : '',
@@ -1081,6 +1351,7 @@ function Settings({ latch, ui }: PageProps) {
     const knownNames = new Set(profiles.map(p => p.name))
     const isKnown = Boolean(route.profile && knownNames.has(route.profile))
     setDraftError('')
+    setDraftAdvanced(Boolean(route.name || route.allowedChatIds || route.allowedSenderIds))
     setDraft({
       id: route.id,
       name: route.name ?? '',
@@ -1139,7 +1410,8 @@ function Settings({ latch, ui }: PageProps) {
     if (!route.enabled) return <ui.Badge tone="neutral">已暂停</ui.Badge>
     const agent = agentsById.get(route.agentId)
     if (!agent) return <ui.Badge tone="warn">Agent 不存在</ui.Badge>
-    if (!agent.available || !agent.canTrigger) return <ui.Badge tone="warn">不可触发</ui.Badge>
+    if (!agent.available) return <ui.Badge tone="warn">不可用</ui.Badge>
+    if (!agent.canTrigger) return <ui.Badge tone="warn">不可触发</ui.Badge>
     if (!inboundEnabled) return <ui.Badge tone="neutral">待开启总开关</ui.Badge>
     const worker = workerByKey.get(route.profile ?? '')
     if (worker) {
@@ -1163,7 +1435,7 @@ function Settings({ latch, ui }: PageProps) {
         </div>
 
         <div className="lk-field-group">
-          <span className="lk-field-label">1. 选择飞书 / Lark 账号（lark-cli profile）</span>
+          <span className="lk-field-label">飞书 / Lark 账号</span>
           <div className="lk-chips">
             <button
               type="button"
@@ -1173,22 +1445,26 @@ function Settings({ latch, ui }: PageProps) {
               onClick={() => setDraft(cur => (cur ? { ...cur, profile: '', customProfile: '' } : cur))}
             >
               <span>默认档案</span>
-              {status?.cli.brand ? <ui.Badge tone="neutral">{formatBrand(status.cli.brand)}</ui.Badge> : null}
+              {status?.cli.brand ? <span className="lk-tag">{formatBrand(status.cli.brand)}</span> : null}
             </button>
-            {profiles.map(item => (
-              <button
-                key={item.name}
-                type="button"
-                className="lk-chip"
-                data-selected={draft.profile === item.name ? 'true' : undefined}
-                disabled={preview || saving}
-                onClick={() => setDraft(cur => (cur ? { ...cur, profile: item.name, customProfile: '' } : cur))}
-              >
-                <span className="lk-mono">{item.botName ? `${item.botName} (${item.name})` : item.name}</span>
-                {item.brand ? <ui.Badge tone="neutral">{formatBrand(item.brand)}</ui.Badge> : null}
-                <ui.Badge tone={item.botReady ? 'ok' : 'warn'}>{item.botReady ? '就绪' : '待登录'}</ui.Badge>
-              </button>
-            ))}
+            {profiles.map(item => {
+              const parts = formatAccountParts(item, item.name, multiProfile)
+              return (
+                <button
+                  key={item.name}
+                  type="button"
+                  className="lk-chip"
+                  title={item.name}
+                  data-selected={draft.profile === item.name ? 'true' : undefined}
+                  disabled={preview || saving}
+                  onClick={() => setDraft(cur => (cur ? { ...cur, profile: item.name, customProfile: '' } : cur))}
+                >
+                  <span className="lk-dot" data-tone={item.botReady ? 'ok' : 'warn'} />
+                  <span className="lk-chip-name">{parts.title}</span>
+                  {item.brand ? <span className="lk-tag">{formatBrand(item.brand)}</span> : null}
+                </button>
+              )
+            })}
             <button
               type="button"
               className="lk-chip"
@@ -1196,12 +1472,12 @@ function Settings({ latch, ui }: PageProps) {
               disabled={preview || saving}
               onClick={() => setDraft(cur => (cur ? { ...cur, profile: '__custom__' } : cur))}
             >
-              手动填档案名…
+              手动填写…
             </button>
           </div>
           {draft.profile === '__custom__' ? (
             <ui.TextField
-              label="自定义 lark-cli profile 名称"
+              label="自定义 lark-cli 档案名"
               value={draft.customProfile}
               placeholder="例如 bot-ci 或 lark-us"
               disabled={preview || saving}
@@ -1211,7 +1487,7 @@ function Settings({ latch, ui }: PageProps) {
         </div>
 
         <div className="lk-field-group">
-          <span className="lk-field-label">2. 选择接收消息的个人 Agent</span>
+          <span className="lk-field-label">目标个人 Agent</span>
           {status && status.agents.length > 0 ? (
             <div className="lk-chips">
               {status.agents.map(agent => {
@@ -1225,7 +1501,7 @@ function Settings({ latch, ui }: PageProps) {
                     disabled={preview || saving}
                     onClick={() => setDraft(cur => (cur ? { ...cur, agentId: agent.id } : cur))}
                   >
-                    <span>{agent.name}</span>
+                    <span className="lk-chip-name">{agent.name}</span>
                     {!ok ? <ui.Badge tone="warn">受限</ui.Badge> : null}
                   </button>
                 )
@@ -1236,7 +1512,8 @@ function Settings({ latch, ui }: PageProps) {
           )}
         </div>
 
-        <ui.Row title="3. 监听消息范围" description="同一账号也可建多条规则，靠下方会话/发送者白名单分流给不同 Agent">
+        <div className="lk-field-group">
+          <span className="lk-field-label">监听范围</span>
           <ui.Segmented
             label="消息范围"
             value={draft.scope}
@@ -1248,38 +1525,51 @@ function Settings({ latch, ui }: PageProps) {
             ]}
             onChange={value => setDraft(cur => (cur ? { ...cur, scope: value as ChatScope } : cur))}
           />
-        </ui.Row>
+        </div>
 
-        <ui.TextField
-          label="规则备注（可选）"
-          value={draft.name}
-          placeholder="例如：研发私聊、CI 告警群"
-          maxLength={40}
-          disabled={preview || saving}
-          onChange={value => setDraft(cur => (cur ? { ...cur, name: value } : cur))}
-        />
-
-        <ui.TextField
-          label="允许的会话 ID（可选，oc_ 开头）"
-          value={draft.allowedChatIds}
-          placeholder="留空不限；多个以逗号分隔，用于把特定群聊定向给该 Agent"
-          disabled={preview || saving}
-          onChange={value => setDraft(cur => (cur ? { ...cur, allowedChatIds: value } : cur))}
-        />
-
-        <ui.TextField
-          label="允许的发送者 ID（可选，ou_ 开头）"
-          value={draft.allowedSenderIds}
-          placeholder="留空不限；多个以逗号分隔，仅放行指定成员的消息"
-          disabled={preview || saving}
-          onChange={value => setDraft(cur => (cur ? { ...cur, allowedSenderIds: value } : cur))}
-        />
+        <div className="lk-fold">
+          <button
+            type="button"
+            className="lk-fold-btn"
+            aria-expanded={draftAdvanced}
+            onClick={() => setDraftAdvanced(open => !open)}
+          >
+            <span>高级选项（备注、群聊与发送者白名单）</span>
+            <span>{draftAdvanced ? '收起' : '展开'}</span>
+          </button>
+          {draftAdvanced ? (
+            <div className="lk-fold-body">
+              <ui.TextField
+                label="规则备注（可选）"
+                value={draft.name}
+                placeholder="例如：研发私聊、CI 告警群"
+                maxLength={40}
+                disabled={preview || saving}
+                onChange={value => setDraft(cur => (cur ? { ...cur, name: value } : cur))}
+              />
+              <ui.TextField
+                label="允许的会话 ID（可选，oc_ 开头）"
+                value={draft.allowedChatIds}
+                placeholder="留空不限；多个以逗号分隔，用于定向特定群聊"
+                disabled={preview || saving}
+                onChange={value => setDraft(cur => (cur ? { ...cur, allowedChatIds: value } : cur))}
+              />
+              <ui.TextField
+                label="允许的发送者 ID（可选，ou_ 开头）"
+                value={draft.allowedSenderIds}
+                placeholder="留空不限；多个以逗号分隔，仅放行指定成员"
+                disabled={preview || saving}
+                onChange={value => setDraft(cur => (cur ? { ...cur, allowedSenderIds: value } : cur))}
+              />
+            </div>
+          ) : null}
+        </div>
 
         {draftError ? <ui.Notice tone="error">{draftError}</ui.Notice> : null}
 
         <div className="lk-inline-row">
-          <span className="lk-step-desc">回复时会自动带上对应账号档案，且每次外发仍需你在 Latch 确认。</span>
-          <div className="lk-hero-actions">
+          <span className="lk-step-desc">回复自动沿用对应账号，外发消息默认经你在 Latch 确认。</span>
+          <div className="lk-actions">
             <ui.Button size="sm" variant="ghost" disabled={saving} onClick={() => setDraft(null)}>
               取消
             </ui.Button>
@@ -1292,120 +1582,124 @@ function Settings({ latch, ui }: PageProps) {
     )
   }
 
-  function renderRouteList() {
-    if (routes.length === 0) return null
-    return (
-      <div className="lk-list">
-        {routes.map(route => {
-          const agent = agentsById.get(route.agentId)
-          const prof = route.profile ? profileByName.get(route.profile) : undefined
-          const chatCount = route.allowedChatIds ? splitTokens(route.allowedChatIds).length : 0
-          const senderCount = route.allowedSenderIds ? splitTokens(route.allowedSenderIds).length : 0
-          const brandLabel = formatBrand(prof?.brand ?? (!route.profile ? status?.cli.brand : undefined))
-          return (
-            <div key={route.id} className="lk-route-card" data-disabled={!route.enabled ? 'true' : undefined}>
-              <div className="lk-route-top">
-                <div className="lk-route-flow">
-                  <ui.Badge tone="neutral">
-                    {prof?.botName ? `${prof.botName} (${route.profile})` : route.profile ? route.profile : '默认档案'}
-                    {brandLabel ? ` · ${brandLabel}` : ''}
-                  </ui.Badge>
-                  <span className="lk-arrow" aria-hidden="true">
-                    →
-                  </span>
-                  <span className="lk-route-agent">{agent?.name ?? route.agentId}</span>
-                  {route.name ? <span className="lk-pill">{route.name}</span> : null}
-                  {renderRouteBadge(route)}
-                </div>
-                <ui.Switch
-                  label={`启用路由 ${route.name || route.profile || '默认'}`}
-                  checked={route.enabled}
-                  disabled={preview || saving}
-                  onChange={checked =>
-                    void persistRoutes(routes.map(item => (item.id === route.id ? { ...item, enabled: checked } : item)))
-                  }
-                />
-              </div>
-
-              <div className="lk-route-bottom">
-                <div className="lk-route-meta">
-                  <span>{SCOPE_LABELS[route.scope]}</span>
-                  {chatCount > 0 ? <ui.Badge tone="neutral">限定 {chatCount} 个会话</ui.Badge> : null}
-                  {senderCount > 0 ? <ui.Badge tone="neutral">限定 {senderCount} 位发送者</ui.Badge> : null}
-                  {route.scope !== 'p2p' && chatCount === 0 && senderCount === 0 ? (
-                    <ui.Badge tone="warn">群聊建议设白名单</ui.Badge>
-                  ) : null}
-                </div>
-                <div className="lk-route-actions">
-                  <ui.Button
-                    size="xs"
-                    variant="outline"
-                    disabled={preview || saving || !status?.triggerSupport || !agent?.canTrigger}
-                    loading={testingId === route.id}
-                    onClick={() => void sendTest(route)}
-                  >
-                    测试
-                  </ui.Button>
-                  <ui.Button size="xs" variant="ghost" disabled={preview || saving} onClick={() => openEditRoute(route)}>
-                    编辑
-                  </ui.Button>
-                  <ui.Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={preview || saving}
-                    onClick={() => void persistRoutes(routes.filter(item => item.id !== route.id))}
-                  >
-                    删除
-                  </ui.Button>
-                </div>
-              </div>
+  function renderRouteItems() {
+    return routes.map(route => {
+      const agent = agentsById.get(route.agentId)
+      const prof = route.profile ? profileByName.get(route.profile) : undefined
+      const parts = formatAccountParts(prof, route.profile, multiProfile)
+      const chatCount = route.allowedChatIds ? splitTokens(route.allowedChatIds).length : 0
+      const senderCount = route.allowedSenderIds ? splitTokens(route.allowedSenderIds).length : 0
+      const brandLabel = formatBrand(prof?.brand ?? (!route.profile ? status?.cli.brand : undefined))
+      const blockReason = route.enabled ? agentBlockHint(agent) : undefined
+      return (
+        <div key={route.id} className="lk-route" data-disabled={!route.enabled ? 'true' : undefined}>
+          <div className="lk-route-top">
+            <div className="lk-route-flow">
+              <span className="lk-account-name" title={route.profile ?? parts.title}>
+                {parts.title}
+              </span>
+              {parts.sub ? (
+                <span className="lk-account-id" title={parts.sub}>
+                  {parts.sub}
+                </span>
+              ) : null}
+              {brandLabel ? <span className="lk-tag">{brandLabel}</span> : null}
+              <span className="lk-arrow" aria-hidden="true">
+                →
+              </span>
+              <span className="lk-route-agent">{agent?.name ?? route.agentId}</span>
+              {route.name ? <span className="lk-tag">{route.name}</span> : null}
+              {renderRouteBadge(route)}
             </div>
-          )
-        })}
-      </div>
-    )
+            <ui.Switch
+              label={`启用路由 ${route.name || parts.title}`}
+              checked={route.enabled}
+              disabled={preview || saving}
+              onChange={checked =>
+                void persistRoutes(routes.map(item => (item.id === route.id ? { ...item, enabled: checked } : item)))
+              }
+            />
+          </div>
+
+          {blockReason ? <div className="lk-row-warn">{blockReason}</div> : null}
+
+          <div className="lk-route-bottom">
+            <div className="lk-route-meta">
+              <span>{SCOPE_LABELS[route.scope]}</span>
+              {chatCount > 0 ? <span className="lk-tag">限定 {chatCount} 个会话</span> : null}
+              {senderCount > 0 ? <span className="lk-tag">限定 {senderCount} 位成员</span> : null}
+              {route.scope !== 'p2p' && chatCount === 0 && senderCount === 0 ? (
+                <ui.Badge tone="warn">群聊建议设白名单</ui.Badge>
+              ) : null}
+            </div>
+            <div className="lk-route-actions">
+              <ui.Button
+                size="xs"
+                variant="outline"
+                disabled={preview || saving || !status?.triggerSupport || !agent?.canTrigger}
+                loading={testingId === route.id}
+                onClick={() => void sendTest(route)}
+              >
+                测试
+              </ui.Button>
+              <ui.Button size="xs" variant="ghost" disabled={preview || saving} onClick={() => openEditRoute(route)}>
+                编辑
+              </ui.Button>
+              <ui.Button
+                size="xs"
+                variant="ghost"
+                disabled={preview || saving}
+                onClick={() => void persistRoutes(routes.filter(item => item.id !== route.id))}
+              >
+                删除
+              </ui.Button>
+            </div>
+          </div>
+        </div>
+      )
+    })
   }
 
-  function renderAccountRows() {
+  function renderAccountItems() {
     if (profiles.length === 0) {
       return (
-        <div className="lk-account-row">
-          <div className="lk-account-lead">
-            <span className="lk-mono">默认档案</span>
-            {status?.cli.brand ? <ui.Badge tone="neutral">{formatBrand(status.cli.brand)}</ui.Badge> : null}
+        <div className="lk-row-item">
+          <div className="lk-row-main">
+            <div className="lk-row-title-line">
+              <span className="lk-row-title">默认档案</span>
+              {status?.cli.brand ? <span className="lk-tag">{formatBrand(status.cli.brand)}</span> : null}
+            </div>
           </div>
-          <ui.Status tone={status?.cli.botReady ? 'ok' : 'warn'}>{status?.cli.botReady ? '机器人已就绪' : '待登录'}</ui.Status>
+          <ui.Status tone={status?.cli.botReady ? 'ok' : 'warn'}>{status?.cli.botReady ? '已就绪' : '待登录'}</ui.Status>
         </div>
       )
     }
-    return (
-      <div className="lk-list">
-        {profiles.map(item => {
-          const worker = workerByKey.get(item.name)
-          const routeCount = routes.filter(r => r.enabled && (r.profile === item.name || (!r.profile && item.active))).length
-          return (
-            <div key={item.name} className="lk-account-row">
-              <div className="lk-account-lead">
-                <span className="lk-mono">{item.botName ? `${item.botName} (${item.name})` : item.name}</span>
-                {item.brand ? <ui.Badge tone="neutral">{formatBrand(item.brand)}</ui.Badge> : null}
-                {item.active ? <ui.Badge tone="neutral">默认</ui.Badge> : null}
-                {routeCount > 0 ? <span className="lk-step-desc">已绑定 {routeCount} 条路由</span> : null}
-              </div>
-              <div className="lk-hero-actions">
-                {worker ? (
-                  <ui.Status tone={WORKER_BADGES[worker.state].tone}>{WORKER_BADGES[worker.state].label}</ui.Status>
-                ) : (
-                  (() => {
-                    const badge = accountReadiness(item)
-                    return <ui.Status tone={badge.tone}>{badge.label}</ui.Status>
-                  })()
-                )}
-              </div>
+    return profiles.map(item => {
+      const worker = workerByKey.get(item.name)
+      const parts = formatAccountParts(item, item.name, multiProfile)
+      const routeCount = routes.filter(r => r.enabled && (r.profile === item.name || (!r.profile && item.active))).length
+      const badge = worker ? WORKER_BADGES[worker.state] : accountReadiness(item)
+      return (
+        <div key={item.name} className="lk-row-item">
+          <div className="lk-row-main">
+            <div className="lk-row-title-line">
+              <span className="lk-account-name" title={item.name}>
+                {parts.title}
+              </span>
+              {parts.sub ? (
+                <span className="lk-account-id" title={parts.sub}>
+                  {parts.sub}
+                </span>
+              ) : null}
+              {item.brand ? <span className="lk-tag">{formatBrand(item.brand)}</span> : null}
+              {item.active && multiProfile ? <span className="lk-tag">默认</span> : null}
             </div>
-          )
-        })}
-      </div>
-    )
+            {routeCount > 0 ? <span className="lk-row-sub">已绑定 {routeCount} 条启用路由</span> : null}
+          </div>
+          <ui.Status tone={badge.tone}>{badge.label}</ui.Status>
+        </div>
+      )
+    })
   }
 
   return (
@@ -1414,67 +1708,90 @@ function Settings({ latch, ui }: PageProps) {
 
       {preview ? (
         <ui.Notice tone="neutral" title="插件预览模式">
-          当前展示多账号 × 多 Agent 路由示意，不会读取或连接本机 lark-cli。点击「应用」并在本机确认后即可接入你的飞书或 Lark 机器人。
+          当前展示多账号 × 多 Agent 路由示意，不会读取或连接本机 lark-cli。应用插件后即可接入真实机器人。
         </ui.Notice>
       ) : null}
 
-      <section className="lk-hero" aria-label="飞书 / Lark 接入概览">
-        <div className="lk-hero-head">
-          <div className="lk-hero-title-wrap">
-            <div className="lk-hero-title-row">
-              <h2 className="lk-hero-title">飞书 / Lark 接入</h2>
+      <header className="lk-header" aria-label="飞书 / Lark 接入概览">
+        <div className="lk-header-top">
+          <div className="lk-header-lead">
+            <div className="lk-title-row">
+              <h2 className="lk-title">飞书 / Lark 接入</h2>
               <ui.Status tone={partialWarning ? 'warn' : allReady ? 'ok' : completedCount >= 2 ? 'warn' : 'neutral'}>
                 {partialWarning
-                  ? `部分账号待登录 · ${listeningWorkers}/${totalWorkers}`
+                  ? `部分待登录 · ${listeningWorkers}/${totalWorkers}`
                   : allReady
-                    ? `已就绪 · ${validEnabledRoutes.length} 条路由监听中`
+                    ? `已就绪 · ${validEnabledRoutes.length} 条监听中`
                     : `配置进度 ${completedCount} / 4`}
               </ui.Status>
             </div>
-            <p className="lk-hero-sub">
+            <p className="lk-subtitle">
               {allReady
-                ? `已接通 ${uniqueActiveProfiles.size} 个账号 → ${uniqueActiveAgents.size} 位个人 Agent（${validEnabledRoutes.length} 条启用规则），外发回复逐次由你审批。`
-                : '支持多账号 / 多机器人同时接入多位个人 Agent：无需公网 Webhook，按下方 4 步即可接通官方开源 lark-cli。'}
+                ? `已接通 ${uniqueActiveProfiles.size} 个账号 → ${uniqueActiveAgents.size} 位个人 Agent，外部消息落入独立话题。`
+                : '经官方开源 lark-cli 直连长连接，支持多机器人同时接入多位个人 Agent，无需公网 Webhook。'}
             </p>
           </div>
-          <div className="lk-hero-actions">
+          <div className="lk-actions">
             {allReady ? (
               <ui.Button size="sm" variant="outline" onClick={() => setShowSetup(open => !(open ?? false))}>
                 {wizardOpen ? '收起向导' : '查看向导'}
               </ui.Button>
             ) : null}
-            <ui.Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh()}>
-              刷新检测
+            <ui.Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh(true)}>
+              刷新
             </ui.Button>
           </div>
         </div>
 
-        <div className="lk-progress-track" aria-hidden="true">
-          {[step1Done, step2Done, step3Done, step4Done].map((done, index) => (
-            <span
-              key={index}
-              className="lk-progress-seg"
-              data-done={done ? 'true' : undefined}
-              data-active={!done && activeStep === index + 1 ? 'true' : undefined}
-            />
-          ))}
-        </div>
-
-        <ul className="lk-boundaries" aria-label="安全与工作方式">
-          <li className="lk-pill">官方开源 @larksuite/cli</li>
-          <li className="lk-pill">多账号 × 多 Agent 路由</li>
-          <li className="lk-pill">外部消息仅入独立话题</li>
-          <li className="lk-pill">外发回复逐次审批</li>
-        </ul>
-      </section>
+        {wizardOpen ? (
+          <>
+            <div className="lk-progress" aria-hidden="true">
+              {[step1Done, step2Done, step3Done, step4Done].map((done, index) => (
+                <span
+                  key={index}
+                  className="lk-progress-seg"
+                  data-done={done ? 'true' : undefined}
+                  data-active={!done && activeStep === index + 1 ? 'true' : undefined}
+                />
+              ))}
+            </div>
+            <ul className="lk-facts" aria-label="安全与工作方式">
+              <li>官方 @larksuite/cli</li>
+              <li>多账号 × 多 Agent</li>
+              <li>消息仅入独立话题</li>
+              <li>外发默认逐次审批</li>
+            </ul>
+          </>
+        ) : null}
+      </header>
 
       {allReady && !wizardOpen ? (
         <>
-          <ui.Group
-            title="路由规则与运行状态"
-            description={bridgeSummary}
-            action={
-              <div className="lk-hero-actions">
+          <div className="lk-metrics" aria-label="运行状态统计">
+            <div className="lk-metric">
+              <span className="lk-metric-label">监听账号</span>
+              <span className="lk-metric-val">
+                {totalWorkers > 0 ? `${listeningWorkers} / ${totalWorkers} 在线` : `${uniqueActiveProfiles.size} 个账号`}
+              </span>
+            </div>
+            <div className="lk-metric">
+              <span className="lk-metric-label">启用路由</span>
+              <span className="lk-metric-val">
+                {validEnabledRoutes.length} / {routes.length} 条
+              </span>
+            </div>
+            <div className="lk-metric">
+              <span className="lk-metric-label">收到 / 已转交</span>
+              <span className="lk-metric-val">
+                {status.bridge ? `${status.bridge.received} / ${status.bridge.acked}` : '0 / 0'}
+              </span>
+            </div>
+          </div>
+
+          <section className="lk-section" aria-label="路由规则">
+            <div className="lk-section-head">
+              <h3 className="lk-section-title">路由规则</h3>
+              <div className="lk-actions">
                 <ui.Button
                   size="sm"
                   variant="primary"
@@ -1492,314 +1809,310 @@ function Settings({ latch, ui }: PageProps) {
                   重启桥接
                 </ui.Button>
               </div>
-            }
-          >
-            <div className="lk-metrics">
-              <div className="lk-metric">
-                <span className="lk-metric-label">监听账号</span>
-                <span className="lk-metric-val">
-                  {totalWorkers > 0 ? `${listeningWorkers} / ${totalWorkers} 已连上` : `${uniqueActiveProfiles.size} 个档案`}
-                </span>
-              </div>
-              <div className="lk-metric">
-                <span className="lk-metric-label">启用路由</span>
-                <span className="lk-metric-val">
-                  {validEnabledRoutes.length} / {routes.length} 条
-                </span>
-              </div>
-              <div className="lk-metric">
-                <span className="lk-metric-label">收到 / 已转交</span>
-                <span className="lk-metric-val">
-                  {status.bridge ? `${status.bridge.received} / ${status.bridge.acked}` : '0 / 0'}
-                </span>
+            </div>
+            <p className="lk-section-desc">{bridgeSummary}</p>
+            {draft ? renderRouteEditor() : null}
+            <div className="lk-well">
+              {renderRouteItems()}
+              <div className="lk-row-item">
+                <div className="lk-row-main">
+                  <span className="lk-row-title">接收消息总开关</span>
+                  <span className="lk-row-sub">
+                    {status.lastTrigger ? `最近触发：${status.lastTrigger.message}` : '关闭后将暂停所有账号的事件长连接'}
+                  </span>
+                </div>
+                <ui.Switch
+                  label="接收消息总开关"
+                  checked={inboundEnabled}
+                  disabled={preview || saving}
+                  onChange={checked => void savePatch({ inboundEnabled: checked })}
+                />
               </div>
             </div>
+          </section>
 
-            <div className="lk-padded-list">
-              {renderRouteEditor()}
-              {renderRouteList()}
+          <section className="lk-section" aria-label="已连接账号">
+            <div className="lk-section-head">
+              <h3 className="lk-section-title">已检测到的账号（{profiles.length || 1}）</h3>
             </div>
-
-            <ui.Row
-              title="接收消息总开关"
-              description={status.lastTrigger ? `最近触发：${status.lastTrigger.message}` : '关闭后将暂停所有账号的事件长连接'}
-            >
-              <ui.Switch
-                label="接收消息总开关"
-                checked={inboundEnabled}
-                disabled={preview || saving}
-                onChange={checked => void savePatch({ inboundEnabled: checked })}
-              />
-            </ui.Row>
-          </ui.Group>
-
-          <ui.Group
-            title={`已检测到的账号（${profiles.length || 1}）`}
-            description="每个 lark-cli profile 对应一个独立的飞书或 Lark 机器人，可同时在线并路由给不同 Agent。"
-          >
-            <div className="lk-padded-list">
-              {renderAccountRows()}
-              <MultiAccountGuide ui={ui} />
+            <div className="lk-well">
+              {renderAccountItems()}
+              <MultiAccountGuide ui={ui} inWell />
             </div>
-          </ui.Group>
+          </section>
         </>
       ) : null}
 
       {wizardOpen ? (
-        <ol className="lk-steps" aria-label="接入引导步骤">
-          {/* Step 1: Install official lark-cli */}
-          <li className="lk-step" data-state={stepState(1, step1Done)}>
-            <button type="button" className="lk-step-head" aria-expanded={expandedStep === 1} onClick={() => toggleStep(1)}>
-              <div className="lk-step-lead">
-                <span className="lk-step-num">{step1Done ? '✓' : '1'}</span>
-                <div className="lk-step-text">
-                  <h3 className="lk-step-title">安装官方 lark-cli</h3>
-                  <p className="lk-step-desc">
-                    {step1Done
-                      ? `已检测到本机 lark-cli${status.cli.version ? `（${status.cli.version}）` : ''}，支持飞书与 Lark 多档案并发。`
-                      : '在终端安装官方开源命令行 @larksuite/cli，同时支持飞书国内版与 Lark 国际版。'}
-                  </p>
+        <div className="lk-well">
+          <ol className="lk-well-list" aria-label="接入引导步骤">
+            {/* Step 1: Install official lark-cli */}
+            <li className="lk-step" data-state={stepState(1, step1Done)} data-open={expandedStep === 1 ? 'true' : undefined}>
+              <button type="button" className="lk-step-head" aria-expanded={expandedStep === 1} onClick={() => toggleStep(1)}>
+                <div className="lk-step-lead">
+                  <span className="lk-step-num">{step1Done ? '✓' : '1'}</span>
+                  <div className="lk-step-text">
+                    <h3 className="lk-step-title">安装官方 lark-cli</h3>
+                    <p className="lk-step-desc">
+                      {step1Done
+                        ? `已就绪${status.cli.version ? `（${status.cli.version}）` : ''}，支持飞书与 Lark 多账号并发。`
+                        : '在终端安装官方开源命令行 @larksuite/cli。'}
+                    </p>
+                  </div>
                 </div>
-              </div>
-              <span className="lk-step-status">
-                <ui.Status tone={step1Done ? 'ok' : 'warn'}>{step1Done ? '已安装' : '未安装'}</ui.Status>
-              </span>
-            </button>
-            {expandedStep === 1 ? (
-              <div className="lk-step-body">
-                <CommandBox command={INSTALL_CMD} ui={ui} />
-                <div className="lk-inline-row">
-                  <span className="lk-step-desc">
-                    {step1Done ? '已在本机就绪，可直接进入第 2 步。' : '安装完成后，点击右侧「重新检测」即可进入下一步。'}
-                  </span>
-                  <ui.Button size="sm" variant={step1Done ? 'outline' : 'primary'} loading={busy} onClick={() => void refresh()}>
-                    重新检测
-                  </ui.Button>
-                </div>
-              </div>
-            ) : null}
-          </li>
-
-          {/* Step 2: Accounts / profiles & event subscription */}
-          <li className="lk-step" data-state={stepState(2, step2Done)}>
-            <button type="button" className="lk-step-head" aria-expanded={expandedStep === 2} onClick={() => toggleStep(2)}>
-              <div className="lk-step-lead">
-                <span className="lk-step-num">{step2Done ? '✓' : '2'}</span>
-                <div className="lk-step-text">
-                  <h3 className="lk-step-title">登录机器人账号（支持多账号）</h3>
-                  <p className="lk-step-desc">
-                    {step2Done
-                      ? `已有 ${readyAccounts.length} 个机器人账号就绪${profiles.length > 1 ? `（共检测到 ${profiles.length} 个档案）` : ''}，可随时继续添加新账号。`
-                      : '先用 lark-cli 登录第一个机器人，并在开放平台应用后台订阅消息事件；需要多账号时再追加档案。'}
-                  </p>
-                </div>
-              </div>
-              <span className="lk-step-status">
-                <ui.Status tone={step2Done ? 'ok' : step1Done ? 'warn' : 'neutral'}>
-                  {step2Done ? `${readyAccounts.length} 个已就绪` : step1Done ? '待登录' : '待前一步'}
-                </ui.Status>
-              </span>
-            </button>
-            {expandedStep === 2 ? (
-              <div className="lk-step-body">
-                {step1Done ? renderAccountRows() : null}
-                <ol className="lk-checklist">
-                  <li>
-                    <strong>推荐（一步到位）：</strong>在终端运行下方 <code>config init --new</code>，扫码即可自动创建专属机器人并配置好 <code>{EVENT_KEY}</code> 长连接，无需手动进开放平台后台。
-                  </li>
-                  <li>
-                    如已配好现有机器人，也可点击下方「打开登录」或运行 <code>{LOGIN_CMD}</code> 完成授权，并确认应用后台已开启长连接与 <code>{EVENT_KEY}</code>。
-                  </li>
-                </ol>
-                <CommandBox command={QUICK_CREATE_CMD} ui={ui} />
-                <div className="lk-inline-row">
-                  <span className="lk-step-desc">
-                    {elsewhere ? '可在运行 Latch 的这台 Mac 终端运行命令，完成后点刷新。' : '授权完成后点击刷新即可自动识别所有档案。'}
-                  </span>
-                  <div className="lk-hero-actions">
-                    <ui.Button
-                      size="sm"
-                      variant={step2Done ? 'outline' : 'primary'}
-                      disabled={preview || !step1Done || elsewhere || !hostInfo.canRun}
-                      onClick={() => runGestureAction(latch.plugin.login({ service: SERVICE }))}
-                    >
-                      {step2Done ? '重新登录默认账号' : '打开登录'}
-                    </ui.Button>
-                    <ui.Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh()}>
-                      刷新状态
+                <span className="lk-step-end">
+                  <ui.Status tone={step1Done ? 'ok' : 'warn'}>{step1Done ? '已安装' : '未安装'}</ui.Status>
+                  <Chevron />
+                </span>
+              </button>
+              {expandedStep === 1 ? (
+                <div className="lk-step-body">
+                  <CommandBox command={INSTALL_CMD} ui={ui} />
+                  <div className="lk-inline-row">
+                    <span className="lk-step-desc">
+                      {step1Done ? '已在本机检测到命令，可继续下一步。' : '安装完成后点击右侧「重新检测」。'}
+                    </span>
+                    <ui.Button size="sm" variant={step1Done ? 'outline' : 'primary'} loading={busy} onClick={() => void refresh(true)}>
+                      重新检测
                     </ui.Button>
                   </div>
                 </div>
-                <MultiAccountGuide ui={ui} defaultOpen={profiles.length > 1} />
-              </div>
-            ) : null}
-          </li>
+              ) : null}
+            </li>
 
-          {/* Step 3: Multi-account × Multi-agent routing rules */}
-          <li className="lk-step" data-state={stepState(3, step3Done)}>
-            <button type="button" className="lk-step-head" aria-expanded={expandedStep === 3} onClick={() => toggleStep(3)}>
-              <div className="lk-step-lead">
-                <span className="lk-step-num">{step3Done ? '✓' : '3'}</span>
-                <div className="lk-step-text">
-                  <h3 className="lk-step-title">配置路由规则（账号 → 个人 Agent）</h3>
-                  <p className="lk-step-desc">
-                    {step3Done
-                      ? `已配置 ${routes.length} 条规则（${validEnabledRoutes.length} 条生效），支持把不同账号或不同群聊定向到不同个人 Agent。`
-                      : '将飞书 / Lark 账号（或指定群聊）绑定到对应的个人 Agent，消息仅进入外部话题，不打扰主对话。'}
-                  </p>
+            {/* Step 2: Accounts / profiles & event subscription */}
+            <li className="lk-step" data-state={stepState(2, step2Done)} data-open={expandedStep === 2 ? 'true' : undefined}>
+              <button type="button" className="lk-step-head" aria-expanded={expandedStep === 2} onClick={() => toggleStep(2)}>
+                <div className="lk-step-lead">
+                  <span className="lk-step-num">{step2Done ? '✓' : '2'}</span>
+                  <div className="lk-step-text">
+                    <h3 className="lk-step-title">登录机器人账号</h3>
+                    <p className="lk-step-desc">
+                      {step2Done
+                        ? `已有 ${readyAccounts.length} 个机器人账号就绪${multiProfile ? `（共 ${profiles.length} 个档案）` : ''}。`
+                        : '扫码新建专属机器人，或登录现有飞书 / Lark 应用并开启长连接。'}
+                    </p>
+                  </div>
                 </div>
-              </div>
-              <span className="lk-step-status">
-                <ui.Status tone={step3Done ? 'ok' : 'warn'}>{step3Done ? `${validEnabledRoutes.length} 条已就绪` : '未配置'}</ui.Status>
-              </span>
-            </button>
-            {expandedStep === 3 ? (
-              <div className="lk-step-body">
-                {status.agents.length === 0 ? (
-                  <ui.Empty
-                    title="还没有个人 Agent"
-                    description="请先到侧栏「我的 Agent」用模板创建一个（如「研发统筹」或「CI 值班」），再回到这里点「刷新检测」。"
-                    action={
-                      <ui.Button size="sm" variant="outline" loading={busy} onClick={() => void refresh()}>
-                        刷新 Agent 列表
+                <span className="lk-step-end">
+                  <ui.Status tone={step2Done ? 'ok' : step1Done ? 'warn' : 'neutral'}>
+                    {step2Done ? `${readyAccounts.length} 个就绪` : step1Done ? '待登录' : '待前一步'}
+                  </ui.Status>
+                  <Chevron />
+                </span>
+              </button>
+              {expandedStep === 2 ? (
+                <div className="lk-step-body">
+                  {step1Done ? <div className="lk-rows">{renderAccountItems()}</div> : null}
+                  <ol className="lk-checklist">
+                    <li>
+                      <strong>一步建号（推荐）：</strong>运行下方 <code>config init --new</code>，扫码即可创建机器人并自动配好 <code>{EVENT_KEY}</code> 长连接。
+                    </li>
+                    <li>
+                      如已有机器人，可点下方「打开登录」或运行 <code>{LOGIN_CMD}</code> 完成授权。
+                    </li>
+                  </ol>
+                  <CommandBox command={QUICK_CREATE_CMD} ui={ui} />
+                  <div className="lk-inline-row">
+                    <span className="lk-step-desc">
+                      {elsewhere ? '请在运行 Latch 的 Mac 终端完成登录，再点刷新。' : '授权完成后点刷新即可识别全部档案。'}
+                    </span>
+                    <div className="lk-actions">
+                      <ui.Button
+                        size="sm"
+                        variant={step2Done ? 'outline' : 'primary'}
+                        disabled={preview || !step1Done || elsewhere || !hostInfo.canRun}
+                        onClick={() => runGestureAction(latch.plugin.login({ service: SERVICE }))}
+                      >
+                        {step2Done ? '重新登录' : '打开登录'}
                       </ui.Button>
-                    }
-                  />
-                ) : routes.length === 0 && !draft ? (
-                  <div className="lk-list">
-                    <div className="lk-inline-row">
-                      <span className="lk-step-desc">快速开始：选一位个人 Agent 建第一条默认路由，或点右侧自定义多账号规则。</span>
-                      <ui.Button size="xs" variant="outline" disabled={preview || saving} onClick={() => openNewRoute()}>
-                        + 自定义多账号路由
+                      <ui.Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh(true)}>
+                        刷新状态
                       </ui.Button>
                     </div>
-                    {status.agents.map(agent => {
-                      const ok = agent.available && agent.canTrigger
-                      return (
-                        <div key={agent.id} className="lk-agent-row">
-                          <div className="lk-agent-info">
-                            <span className="lk-agent-name">{agent.name}</span>
-                            <span className="lk-agent-desc">
-                              {!agent.available
-                                ? '当前不可用，请检查它的模型或配置'
-                                : !agent.canTrigger
-                                  ? '超出本机无人值守等级（建议选内置 Harness 的个人 Agent 或调整安全策略）'
-                                  : agent.description || '可用于接收外部消息'}
-                            </span>
-                          </div>
+                  </div>
+                  <MultiAccountGuide ui={ui} defaultOpen={multiProfile} />
+                </div>
+              ) : null}
+            </li>
+
+            {/* Step 3: Multi-account × Multi-agent routing rules */}
+            <li className="lk-step" data-state={stepState(3, step3Done)} data-open={expandedStep === 3 ? 'true' : undefined}>
+              <button type="button" className="lk-step-head" aria-expanded={expandedStep === 3} onClick={() => toggleStep(3)}>
+                <div className="lk-step-lead">
+                  <span className="lk-step-num">{step3Done ? '✓' : '3'}</span>
+                  <div className="lk-step-text">
+                    <h3 className="lk-step-title">绑定个人 Agent 路由</h3>
+                    <p className="lk-step-desc">
+                      {step3Done
+                        ? `已配置 ${routes.length} 条路由（${validEnabledRoutes.length} 条生效），消息落入独立话题。`
+                        : '把飞书机器人或指定群聊绑定给对应个人 Agent，不打扰主对话。'}
+                    </p>
+                  </div>
+                </div>
+                <span className="lk-step-end">
+                  <ui.Status tone={step3Done ? 'ok' : 'warn'}>{step3Done ? `${validEnabledRoutes.length} 条已就绪` : '未配置'}</ui.Status>
+                  <Chevron />
+                </span>
+              </button>
+              {expandedStep === 3 ? (
+                <div className="lk-step-body">
+                  {status.agents.length === 0 ? (
+                    <ui.Empty
+                      title="还没有个人 Agent"
+                      description="请先到侧栏「我的 Agent」用模板创建一个（如「研发统筹」），再点右侧刷新。"
+                      action={
+                        <ui.Button size="sm" variant="outline" loading={busy} onClick={() => void refresh(false)}>
+                          刷新列表
+                        </ui.Button>
+                      }
+                    />
+                  ) : routes.length === 0 && !draft ? (
+                    <>
+                      <div className="lk-subhead">
+                        <span className="lk-step-desc">选一位个人 Agent 快速建联，或自定义群聊与多账号规则</span>
+                        <ui.Button size="xs" variant="outline" disabled={preview || saving} onClick={() => openNewRoute()}>
+                          + 自定义路由
+                        </ui.Button>
+                      </div>
+                      <div className="lk-rows">
+                        {status.agents.map(agent => {
+                          const ok = agent.available && agent.canTrigger
+                          const hint = agentBlockHint(agent)
+                          return (
+                            <div key={agent.id} className="lk-row-item">
+                              <div className="lk-row-main">
+                                <div className="lk-row-title-line">
+                                  <span className="lk-row-title">{agent.name}</span>
+                                  {!ok ? <ui.Badge tone="warn">受限</ui.Badge> : null}
+                                </div>
+                                <span className={hint ? 'lk-row-warn' : 'lk-row-sub'}>
+                                  {hint ?? (agent.description || '可直接接收外部消息')}
+                                </span>
+                              </div>
+                              <ui.Button
+                                size="sm"
+                                variant={ok ? 'primary' : 'outline'}
+                                disabled={preview || saving}
+                                onClick={() =>
+                                  void persistRoutes([
+                                    {
+                                      id: 'r1',
+                                      enabled: true,
+                                      ...(profiles[0]?.name ? { profile: profiles[0].name } : {}),
+                                      agentId: agent.id,
+                                      scope: 'p2p',
+                                    },
+                                  ])
+                                }
+                              >
+                                绑定
+                              </ui.Button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      {renderRouteEditor()}
+                      {routes.length > 0 ? <div className="lk-rows">{renderRouteItems()}</div> : null}
+                      {!draft ? (
+                        <div className="lk-subhead">
+                          <span className="lk-step-desc">
+                            支持多账号一对一，或按群聊白名单分流给不同 Agent（最多 {MAX_ROUTES} 条）
+                          </span>
                           <ui.Button
                             size="sm"
-                            variant={ok ? 'secondary' : 'outline'}
-                            disabled={preview || saving}
-                            onClick={() =>
-                              void persistRoutes([
-                                {
-                                  id: 'r1',
-                                  enabled: true,
-                                  ...(profiles[0]?.name ? { profile: profiles[0].name } : {}),
-                                  agentId: agent.id,
-                                  scope: 'p2p',
-                                },
-                              ])
-                            }
+                            variant="outline"
+                            disabled={preview || saving || routes.length >= MAX_ROUTES}
+                            onClick={() => openNewRoute()}
                           >
-                            添加为路由
+                            + 添加路由
                           </ui.Button>
                         </div>
-                      )
-                    })}
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              ) : null}
+            </li>
+
+            {/* Step 4: Master toggle + live verification */}
+            <li className="lk-step" data-state={stepState(4, step4Done)} data-open={expandedStep === 4 ? 'true' : undefined}>
+              <button type="button" className="lk-step-head" aria-expanded={expandedStep === 4} onClick={() => toggleStep(4)}>
+                <div className="lk-step-lead">
+                  <span className="lk-step-num">{step4Done ? '✓' : '4'}</span>
+                  <div className="lk-step-text">
+                    <h3 className="lk-step-title">开启消息接收并自测</h3>
+                    <p className="lk-step-desc">
+                      {step4Done ? bridgeSummary : '打开总开关建立事件长连接，再发一条本地测试消息验证链路。'}
+                    </p>
                   </div>
-                ) : (
-                  <div className="lk-list">
-                    {renderRouteEditor()}
-                    {renderRouteList()}
-                    {!draft ? (
-                      <div className="lk-inline-row">
-                        <span className="lk-step-desc">
-                          可继续添加多条规则：多账号一对一、或同一账号按群聊白名单分流给多位 Agent（最多 {MAX_ROUTES} 条）。
+                </div>
+                <span className="lk-step-end">
+                  {partialWarning ? (
+                    <ui.Status tone="warn">部分待登录</ui.Status>
+                  ) : step4Done ? (
+                    <ui.Status tone="ok">监听中</ui.Status>
+                  ) : !inboundEnabled ? (
+                    <ui.Status tone="neutral">未开启</ui.Status>
+                  ) : serviceBadge ? (
+                    <ui.Status tone={serviceBadge.tone}>{serviceBadge.label}</ui.Status>
+                  ) : null}
+                  <Chevron />
+                </span>
+              </button>
+              {expandedStep === 4 ? (
+                <div className="lk-step-body">
+                  <div className="lk-rows">
+                    <div className="lk-row-item">
+                      <div className="lk-row-main">
+                        <span className="lk-row-title">开启消息接收总开关</span>
+                        <span className="lk-row-sub">{bridgeSummary}</span>
+                      </div>
+                      <ui.Switch
+                        label="开启消息接收总开关"
+                        checked={inboundEnabled}
+                        disabled={preview || saving}
+                        onChange={checked => void savePatch({ inboundEnabled: checked })}
+                      />
+                    </div>
+                    <div className="lk-row-item">
+                      <div className="lk-row-main">
+                        <span className="lk-row-title">本地连通自测</span>
+                        <span className="lk-row-sub">
+                          {status.lastTrigger
+                            ? `最近一次：${status.lastTrigger.message}`
+                            : '不向真实飞书发信，直接向首条生效路由的目标 Agent 发一条测试话题'}
                         </span>
+                      </div>
+                      <div className="lk-actions">
                         <ui.Button
                           size="sm"
                           variant="outline"
-                          disabled={preview || saving || routes.length >= MAX_ROUTES}
-                          onClick={() => openNewRoute()}
+                          disabled={preview || testingId !== null || !status.triggerSupport || validEnabledRoutes.length === 0}
+                          loading={testingId !== null}
+                          onClick={() => void sendTest(validEnabledRoutes[0])}
                         >
-                          + 添加路由
+                          发送测试
+                        </ui.Button>
+                        <ui.Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={preview || !service || elsewhere}
+                          onClick={() => runGestureAction(latch.plugin.services.restart(SERVICE))}
+                        >
+                          重启桥接
                         </ui.Button>
                       </div>
-                    ) : null}
+                    </div>
                   </div>
-                )}
-              </div>
-            ) : null}
-          </li>
-
-          {/* Step 4: Master toggle + live verification */}
-          <li className="lk-step" data-state={stepState(4, step4Done)}>
-            <button type="button" className="lk-step-head" aria-expanded={expandedStep === 4} onClick={() => toggleStep(4)}>
-              <div className="lk-step-lead">
-                <span className="lk-step-num">{step4Done ? '✓' : '4'}</span>
-                <div className="lk-step-text">
-                  <h3 className="lk-step-title">开启消息接收并验证链路</h3>
-                  <p className="lk-step-desc">
-                    {step4Done ? bridgeSummary : '打开总开关为全部已启用账号建立长连接，再发一条本地自测事件验证路由。'}
-                  </p>
                 </div>
-              </div>
-              <span className="lk-step-status">
-                {partialWarning ? (
-                  <ui.Status tone="warn">部分待登录</ui.Status>
-                ) : step4Done ? (
-                  <ui.Status tone="ok">监听中</ui.Status>
-                ) : !inboundEnabled ? (
-                  <ui.Status tone="neutral">未开启</ui.Status>
-                ) : serviceBadge ? (
-                  <ui.Status tone={serviceBadge.tone}>{serviceBadge.label}</ui.Status>
-                ) : null}
-              </span>
-            </button>
-            {expandedStep === 4 ? (
-              <div className="lk-step-body">
-                <ui.Row title="开启消息接收总开关" description={bridgeSummary}>
-                  <ui.Switch
-                    label="开启消息接收总开关"
-                    checked={inboundEnabled}
-                    disabled={preview || saving}
-                    onChange={checked => void savePatch({ inboundEnabled: checked })}
-                  />
-                </ui.Row>
-                <ui.Row
-                  title="本地连通自测"
-                  description={
-                    status.lastTrigger
-                      ? `最近一次：${status.lastTrigger.message}`
-                      : '不向真实飞书 / Lark 发信，向首条生效路由的目标 Agent 发送一条测试话题'
-                  }
-                >
-                  <div className="lk-hero-actions">
-                    <ui.Button
-                      size="sm"
-                      variant="outline"
-                      disabled={preview || testingId !== null || !status.triggerSupport || validEnabledRoutes.length === 0}
-                      loading={testingId !== null}
-                      onClick={() => void sendTest(validEnabledRoutes[0])}
-                    >
-                      发送测试事件
-                    </ui.Button>
-                    <ui.Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={preview || !service || elsewhere}
-                      onClick={() => runGestureAction(latch.plugin.services.restart(SERVICE))}
-                    >
-                      重启桥接
-                    </ui.Button>
-                  </div>
-                </ui.Row>
-              </div>
-            ) : null}
-          </li>
-        </ol>
+              ) : null}
+            </li>
+          </ol>
+        </div>
       ) : null}
 
       {testNotice ? <ui.Notice tone="neutral">{testNotice}</ui.Notice> : null}

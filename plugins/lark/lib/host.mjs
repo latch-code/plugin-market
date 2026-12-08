@@ -426,6 +426,8 @@ function buildTriggerPrompt(event, route) {
 
 // host/host.ts
 var COMMAND_TIMEOUT_MS = 2e4;
+var PROBE_TIMEOUT_MS = 5e3;
+var STATUS_CACHE_TTL_MS = 2e4;
 var OUTPUT_BYTES = 128 * 1024;
 var POLL_INTERVAL_MS = 1500;
 var INITIAL_POLL_MS = 200;
@@ -452,12 +454,13 @@ async function inspectCliAndProfiles(find, home, extraProfiles, signal) {
   const path = find(PROGRAM);
   if (!path) return { cli: { installed: false }, profiles: [] };
   const env = cliEnvironment(process.env, home, [dirname(path), dirname(process.execPath)]);
-  const options = { timeoutMs: 1e4, maxOutputBytes: 32 * 1024, env, ...signal ? { signal } : {} };
-  const [version, defaultAuth, defaultDryRun, profileList] = await Promise.all([
+  const options = { timeoutMs: PROBE_TIMEOUT_MS, maxOutputBytes: 32 * 1024, env, ...signal ? { signal } : {} };
+  const [version, defaultAuth, defaultDryRun, profileList, defaultBotInfo] = await Promise.all([
     runCommand(path, ["--version"], options).catch(() => void 0),
     runCommand(path, ["auth", "status"], options).catch(() => void 0),
     runCommand(path, ["event", "consume", "im.message.receive_v1", "--as", "bot", "--dry-run"], options).catch(() => void 0),
-    runCommand(path, ["profile", "list"], options).catch(() => void 0)
+    runCommand(path, ["profile", "list"], options).catch(() => void 0),
+    runCommand(path, ["api", "GET", "/open-apis/bot/v3/info", "--as", "bot", "--format", "json"], options).catch(() => void 0)
   ]);
   const cli = { installed: true };
   const parsedVersion = version && version.code === 0 ? parseVersion(`${version.stdout}
@@ -471,6 +474,7 @@ ${version.stderr}`) : void 0;
     if (defaultPreflight.consoleEventOk !== void 0) cli.consoleEventOk = defaultPreflight.consoleEventOk;
     if (defaultPreflight.scopesOk !== void 0) cli.scopesOk = defaultPreflight.scopesOk;
   }
+  const defaultBotName = defaultBotInfo && !defaultBotInfo.timedOut && defaultBotInfo.signal === null && defaultBotInfo.code === 0 ? parseBotName(defaultBotInfo.stdout) : void 0;
   const discovered = profileList && !profileList.timedOut && profileList.signal === null && profileList.code === 0 ? parseProfileList(profileList.stdout) : [];
   const merged = /* @__PURE__ */ new Map();
   for (const item of discovered) merged.set(item.name, item);
@@ -482,18 +486,10 @@ ${version.stderr}`) : void 0;
   }
   const profiles = await Promise.all(
     [...merged.values()].map(async (item) => {
-      const prefix = profileArgs(item.name);
-      const botInfoPromise = runCommand(
-        path,
-        [...prefix, "api", "GET", "/open-apis/bot/v3/info", "--as", "bot", "--format", "json"],
-        options
-      ).catch(() => void 0);
       if (item.active && defaultAuthParsed.botReady !== void 0) {
-        const infoRes2 = await botInfoPromise;
-        const botName2 = infoRes2 && !infoRes2.timedOut && infoRes2.signal === null && infoRes2.code === 0 ? parseBotName(infoRes2.stdout) : void 0;
         return {
           ...item,
-          ...botName2 ? { botName: botName2 } : {},
+          ...defaultBotName ? { botName: defaultBotName } : {},
           ...defaultAuthParsed.brand && !item.brand ? { brand: defaultAuthParsed.brand } : {},
           botReady: defaultAuthParsed.botReady,
           userReady: defaultAuthParsed.userReady,
@@ -504,14 +500,22 @@ ${version.stderr}`) : void 0;
           } : {}
         };
       }
-      const [authRes, dryRes, infoRes] = await Promise.all([
+      const prefix = profileArgs(item.name);
+      const [authRes, dryRes] = await Promise.all([
         runCommand(path, [...prefix, "auth", "status"], options).catch(() => void 0),
-        runCommand(path, [...prefix, "event", "consume", "im.message.receive_v1", "--as", "bot", "--dry-run"], options).catch(() => void 0),
-        botInfoPromise
+        runCommand(path, [...prefix, "event", "consume", "im.message.receive_v1", "--as", "bot", "--dry-run"], options).catch(() => void 0)
       ]);
       const auth = authRes && !authRes.timedOut && authRes.signal === null && authRes.code === 0 ? parseAuthStatus(authRes.stdout) : {};
       const preflight = dryRes && !dryRes.timedOut && dryRes.signal === null && dryRes.code === 0 ? parseEventDryRun(dryRes.stdout) : void 0;
-      const botName = infoRes && !infoRes.timedOut && infoRes.signal === null && infoRes.code === 0 ? parseBotName(infoRes.stdout) : void 0;
+      let botName;
+      if (auth.botReady === true) {
+        const infoRes = await runCommand(
+          path,
+          [...prefix, "api", "GET", "/open-apis/bot/v3/info", "--as", "bot", "--format", "json"],
+          options
+        ).catch(() => void 0);
+        botName = infoRes && !infoRes.timedOut && infoRes.signal === null && infoRes.code === 0 ? parseBotName(infoRes.stdout) : void 0;
+      }
       return {
         ...item,
         ...botName ? { botName } : {},
@@ -678,18 +682,38 @@ var host_default = defineHostModule({
     } else {
       context.onDispose(() => controller.abort());
     }
+    let cachedInspection;
+    let inflightInspection;
     context.registerMethod({
       name: "status",
       access: "view",
       local: false,
       timeoutMs: 25e3,
-      async run(_input, { signal }) {
+      async run(input, { signal }) {
+        const force = recordOf(input) && input.force === true;
         const configuredProfiles = [
           ...legacyProfile ? [legacyProfile] : [],
           ...routes.map((route) => route.profile).filter((p) => Boolean(p))
         ];
+        const cacheKey = [...new Set(configuredProfiles)].sort().join("\0");
+        const readCli = () => {
+          if (!force && cachedInspection && cachedInspection.key === cacheKey && Date.now() - cachedInspection.at < STATUS_CACHE_TTL_MS) {
+            return Promise.resolve(cachedInspection.data);
+          }
+          if (!force && inflightInspection && inflightInspection.key === cacheKey) {
+            return inflightInspection.promise;
+          }
+          const promise = inspectCliAndProfiles((name) => context.findCommand(name), home, configuredProfiles, controller.signal).then((data) => {
+            cachedInspection = { key: cacheKey, at: Date.now(), data };
+            return data;
+          }).finally(() => {
+            if (inflightInspection?.promise === promise) inflightInspection = void 0;
+          });
+          inflightInspection = { key: cacheKey, promise };
+          return promise;
+        };
         const [{ cli, profiles }, agents] = await Promise.all([
-          inspectCliAndProfiles((name) => context.findCommand(name), home, configuredProfiles, signal),
+          readCli(),
           context.agents ? context.agents.list().catch(() => []) : Promise.resolve([])
         ]);
         let bridge;

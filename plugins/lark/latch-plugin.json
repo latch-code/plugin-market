@@ -2,7 +2,7 @@
   "formatVersion": 2,
   "id": "lark",
   "name": "飞书 / Lark",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "经官方开源 lark-cli 支持多账号 / 多机器人同时接入多位 Latch 个人 Agent，并提供按账号路由的会话读取与审批发送工具。",
   "requires": {
     "appSdk": "^1"

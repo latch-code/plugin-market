@@ -488,6 +488,12 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
       assert.equal(triggers.length, 3)
       assert.equal(triggers[2]?.agentId, AGENT_2)
       assert.equal(triggers[2]?.threadKey, 'lark:self-test:bot-b')
+
+      // Cached status returns immediately without re-probing; `{ force: true }` performs a fresh probe.
+      const cachedStatus = (await ctx.call('status')) as LarkStatusView
+      assert.equal(cachedStatus.profiles.length, 3)
+      const forcedStatus = (await ctx.call('status', { force: true })) as LarkStatusView
+      assert.equal(forcedStatus.profiles.length, 3)
     } finally {
       await ctx.dispose()
       await bridge.close()
