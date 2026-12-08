@@ -1,0 +1,119 @@
+{
+  "formatVersion": 2,
+  "id": "lark",
+  "name": "飞书 / Lark",
+  "version": "1.0.0",
+  "description": "经官方开源 lark-cli 支持多账号 / 多机器人同时接入多位 Latch 个人 Agent，并提供按账号路由的会话读取与审批发送工具。",
+  "requires": {
+    "appSdk": "^1"
+  },
+  "host": [
+    "./lib/host.mjs"
+  ],
+  "skills": [
+    {
+      "id": "lark-workflow",
+      "name": "飞书 / Lark 协作",
+      "description": "在 Latch 个人 Agent 中处理来自飞书或 Lark（含多账号）的外部消息、查看上下文并安全起草回复。",
+      "file": "./SKILL.md"
+    }
+  ],
+  "settings": [
+    {
+      "key": "inboundEnabled",
+      "title": "接收飞书 / Lark 消息触发 Agent",
+      "description": "开启后经官方 lark-cli 为各启用账号建立长连接，按路由规则将消息转交对应的个人 Agent 独立话题会话。",
+      "type": "boolean",
+      "default": false
+    },
+    {
+      "key": "routesJson",
+      "title": "多账号路由规则（JSON）",
+      "description": "由插件设置页维护的多账号 × 多 Agent 路由配置（最多 16 条，单条可独立指定 profile、目标 Agent、消息范围与白名单）。",
+      "type": "text"
+    },
+    {
+      "key": "targetAgentId",
+      "title": "默认接收消息的 Agent（单路由兼容）",
+      "description": "未配置多路由时生效的个人 Agent ID（形如 agt_...）。",
+      "type": "text"
+    },
+    {
+      "key": "chatScope",
+      "title": "默认消息范围（单路由兼容）",
+      "description": "仅私聊最安全；选群内 @ 或全部消息时，建议配合会话或发送者白名单使用。",
+      "type": "select",
+      "options": [
+        { "value": "p2p", "label": "仅私聊消息" },
+        { "value": "mentions", "label": "私聊与群内 @ 提及" },
+        { "value": "all", "label": "全部机器人可见消息" }
+      ],
+      "default": "p2p"
+    },
+    {
+      "key": "allowedChatIds",
+      "title": "默认允许的会话 ID（单路由兼容）",
+      "description": "留空不限；填写逗号分隔的 oc_ 开头会话 ID。",
+      "type": "text"
+    },
+    {
+      "key": "allowedSenderIds",
+      "title": "默认允许的发送者 ID（单路由兼容）",
+      "description": "留空不限；填写逗号分隔的 ou_ 开头用户 open_id。",
+      "type": "text"
+    },
+    {
+      "key": "profile",
+      "title": "默认 lark-cli 配置档案（单路由兼容）",
+      "description": "留空使用 lark-cli 默认档案；多账号场景请优先使用上方多路由规则。",
+      "type": "text"
+    }
+  ],
+  "services": [
+    {
+      "id": "bridge",
+      "title": "飞书 / Lark 事件桥接",
+      "script": "./lib/bridge.mjs",
+      "args": [
+        "--port",
+        "{port}",
+        "--token-file",
+        "{tokenFile}",
+        "--enabled",
+        "{setting:inboundEnabled}",
+        "--managed"
+      ],
+      "health": {
+        "path": "/healthz"
+      },
+      "startupTimeoutMs": 30000,
+      "waits": {
+        "3": "login"
+      },
+      "login": {
+        "command": "lark-cli",
+        "args": [
+          "auth",
+          "login"
+        ]
+      }
+    }
+  ],
+  "apps": [
+    {
+      "id": "settings",
+      "title": "设置",
+      "icon": "settings",
+      "entry": "src/settings.tsx",
+      "placement": "settings",
+      "dataVersion": 1,
+      "capabilities": {
+        "plugin.methods": [
+          "status",
+          "testTrigger"
+        ],
+        "plugin.settings": "write"
+      }
+    }
+  ]
+}

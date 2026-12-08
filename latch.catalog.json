@@ -92,6 +92,29 @@
         "agent": "Shows you session statistics without requiring extra work from the agent.",
         "access": "The panel runs with workbench page permissions. The context interface provides read-only statistics and turn navigation for the current session. Confirm this code on the host Mac before applying it."
       }
+    },
+    {
+      "id": "lark",
+      "folder": "plugins/lark",
+      "manifest": "latch-plugin.json",
+      "files": ["lib/host.mjs", "lib/bridge.mjs", "SKILL.md", "src/settings.tsx"],
+      "facets": ["tool", "skill", "app"],
+      "zh": {
+        "name": "飞书 / Lark",
+        "kind": "工具 · 技能 · 设置页",
+        "summary": "经官方开源 lark-cli 支持多账号 / 多机器人同时接入多位个人 Agent，并在审批后查看或回复会话。",
+        "use": "在这台 Mac 安装并登录官方 @larksuite/cli（支持多 profile 分别接入飞书与 Lark 国际版），在插件设置页为每个账号或群聊配置目标个人 Agent 与白名单。",
+        "agent": "按多账号路由规则将外部消息送入对应个人 Agent 的独立话题会话（不碰唯一聊天）；另提供支持按 profile 调用的列出、读取、搜索、回复与发送五个需逐次审批的工具与协作技能。",
+        "access": "可信本机 Host 模块与托管回环桥接服务，调用你本机已登录的 lark-cli；外部消息按不可信资料处理。首次应用与授权设置页需在 Mac 确认。"
+      },
+      "en": {
+        "name": "Lark / Feishu",
+        "kind": "Tools · Skill · Settings page",
+        "summary": "Connect multiple Lark or Feishu accounts via the official open-source lark-cli to route messages to multiple Personal Agents, and read or reply with approval.",
+        "use": "Install and sign in to the official @larksuite/cli on the host Mac (using multiple profiles for multiple bots or Feishu + Lark), then map each account or chat allowlist to a Personal Agent in plugin settings.",
+        "agent": "Routes inbound messages per account and filter into dedicated external threads of the matching Personal Agents without touching their main chats, and adds five profile-aware approval-gated tools plus a workflow skill.",
+        "access": "Trusted local Host module and loopback bridge service running your signed-in lark-cli; inbound text is treated as untrusted external material. Confirm code and settings page capabilities on the host Mac."
+      }
     }
   ]
 }
