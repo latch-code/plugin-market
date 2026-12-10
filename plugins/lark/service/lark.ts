@@ -709,6 +709,7 @@ export function buildTriggerPrompt(
   const cleanProfile = validProfile(route?.profile)
   const cleanRouteName = route?.name ? cleanText(route.name, 40) : undefined
   const profileHint = cleanProfile ? `（传入 profile: "${cleanProfile}"）` : ''
+  const replyFence = '最终答复只写一个 latch-reply 围栏，普通正文以 ```latch-reply 开始、以 ``` 结束。正文含反引号代码围栏时，外层使用比正文最长围栏多一个的反引号，开头和结尾数量相同。'
   const legacyHint = `这条路由只接收来信。需要回复且本轮有 lark_reply_message 工具时，可调用它${profileHint}提交审批；工具不可用时，在 Latch 留下回复草稿。`
   const lines = [
     `来源：飞书 / Lark（${event.chatType === 'group' ? '群聊' : '私聊'}）`,
@@ -726,9 +727,9 @@ export function buildTriggerPrompt(
     event.content || '（非纯文本消息或正文为空，可用 lark_read_messages 查看上下文）',
     '',
     replyMode === 'conversation'
-      ? '需要回复时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏。围栏内写给这个对话的完整正文，只使用适合向对方分享的信息。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。'
+      ? `需要回复时，${replyFence}围栏内写给对方看的完整正文。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。`
       : replyMode === 'source'
-      ? '请先判断是否需要回复原消息。需要时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏，围栏内只写准备给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，正常在 Latch 内说明。'
+      ? `请先判断是否需要回复原消息。需要时，${replyFence}围栏内只写给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，在 Latch 内正常说明。`
       : replyMode === 'receive-only'
       ? '用户已为此连接选择仅接收来信。将处理结果留在 Latch。'
       : legacyHint,

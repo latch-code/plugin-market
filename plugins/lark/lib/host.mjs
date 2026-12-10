@@ -80,6 +80,23 @@ function runCommand(path, args, options) {
   });
 }
 
+// host/message-format.ts
+var blockMarkup = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:[-*+]|\d{1,9}[.)])[ \t]+|`{3,}|~{3,}|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$|\|?\s*:?-{3,}:?\s*\|)/mu;
+var inlineMarkup = /(`+)[^\n]*?\1|(\*{1,3}|_{1,3}|~~)(?=\S)[^\n]*?\S\2|\[[^\]\n]+\](?:\(|\[)|<https?:\/\//iu;
+var platformMarkup = /!\[|<\s*\/?\s*(?:at|person|img|image|a|button|interactive_container)\b|&(?:lt\b|amp;|#)/iu;
+var nonWebLink = /\]\((?!\s*<?https?:\/\/)|^ {0,3}\[[^\]\n]+\]:(?!\s*<?https?:\/\/)|<(?!https?:\/\/)[a-z][a-z\d+.-]*:/imu;
+function messageBody(text, preference) {
+  const literal = platformMarkup.test(text) || nonWebLink.test(text);
+  const markdown = !literal && (preference === "markdown" || preference === "auto" && (blockMarkup.test(text) || inlineMarkup.test(text)));
+  const post = markdown || literal;
+  const content = post ? { zh_cn: { content: [[{ tag: markdown ? "md" : "text", text }]] } } : { text };
+  return { msg_type: post ? "post" : "text", content: JSON.stringify(content), format: markdown ? "markdown" : "text" };
+}
+function toolMessageBody(text, preference) {
+  const body = messageBody(text, preference);
+  return body.msg_type === "text" ? { flags: ["--text", "-"], input: text } : { flags: ["--msg-type", "post", "--content", "-"], input: body.content.replaceAll("<", "\\u003c") };
+}
+
 // host/source-reply.ts
 import { createHash as createHash2 } from "node:crypto";
 
@@ -458,6 +475,7 @@ function buildTriggerPrompt(event, route, replyMode = "legacy") {
   const cleanProfile = validProfile(route?.profile);
   const cleanRouteName = route?.name ? cleanText(route.name, 40) : void 0;
   const profileHint = cleanProfile ? `（传入 profile: "${cleanProfile}"）` : "";
+  const replyFence = "最终答复只写一个 latch-reply 围栏，普通正文以 ```latch-reply 开始、以 ``` 结束。正文含反引号代码围栏时，外层使用比正文最长围栏多一个的反引号，开头和结尾数量相同。";
   const legacyHint = `这条路由只接收来信。需要回复且本轮有 lark_reply_message 工具时，可调用它${profileHint}提交审批；工具不可用时，在 Latch 留下回复草稿。`;
   const lines = [
     `来源：飞书 / Lark（${event.chatType === "group" ? "群聊" : "私聊"}）`,
@@ -474,7 +492,7 @@ function buildTriggerPrompt(event, route, replyMode = "legacy") {
     "消息正文：",
     event.content || "（非纯文本消息或正文为空，可用 lark_read_messages 查看上下文）",
     "",
-    replyMode === "conversation" ? "需要回复时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏。围栏内写给这个对话的完整正文，只使用适合向对方分享的信息。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。" : replyMode === "source" ? "请先判断是否需要回复原消息。需要时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏，围栏内只写准备给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，正常在 Latch 内说明。" : replyMode === "receive-only" ? "用户已为此连接选择仅接收来信。将处理结果留在 Latch。" : legacyHint
+    replyMode === "conversation" ? `需要回复时，${replyFence}围栏内写给对方看的完整正文。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。` : replyMode === "source" ? `请先判断是否需要回复原消息。需要时，${replyFence}围栏内只写给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，在 Latch 内正常说明。` : replyMode === "receive-only" ? "用户已为此连接选择仅接收来信。将处理结果留在 Latch。" : legacyHint
   ];
   return lines.join("\n");
 }
@@ -547,12 +565,8 @@ async function sendSourceReply({ target, text, operationId, signal, authorize },
     return { status: "unavailable" };
   }
   try {
-    const data = {
-      msg_type: "text",
-      content: JSON.stringify({ text }),
-      uuid: operationId,
-      ...target.thread === "true" ? { reply_in_thread: true } : {}
-    };
+    const { msg_type, content, format } = messageBody(text, "auto");
+    const data = { msg_type, content, uuid: operationId, ...target.thread === "true" ? { reply_in_thread: true } : {} };
     const result = await invoke([
       ...profileArgs(target.app),
       "api",
@@ -569,7 +583,7 @@ async function sendSourceReply({ target, text, operationId, signal, authorize },
       const response = JSON.parse(result.stdout);
       const receipt = response?.data?.message_id;
       if (response?.ok === true && typeof receipt === "string" && validMessageId(receipt) && receipt !== target.message && response.data?.chat_id === target.chat) {
-        return { status: "sent", receipt };
+        return { status: "sent", receipt, format };
       }
     }
   } catch {
@@ -1109,8 +1123,8 @@ var host_default = defineHostModule({
         const text = cleanText(args.text, 4e3);
         if (!text) throw new Error("回复内容不能为空。");
         const as = args.as === "user" ? "user" : "bot";
-        const bodyFlag = args.format === "markdown" ? "--markdown" : "--text";
         const chosenProfile = resolveToolProfile(args.profile, defaultToolProfile);
+        const body = toolMessageBody(text, args.format === "markdown" ? "markdown" : "text");
         const cliArgs = [
           "im",
           "+messages-reply",
@@ -1118,13 +1132,12 @@ var host_default = defineHostModule({
           as,
           "--message-id",
           args.message_id.trim(),
-          bodyFlag,
-          "-",
+          ...body.flags,
           "--idempotency-key",
           randomUUID()
         ];
         if (args.reply_in_thread === true) cliArgs.push("--reply-in-thread");
-        const res = await runLark((name) => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: text });
+        const res = await runLark((name) => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: body.input });
         return {
           text: formatCliOutput(res.stdout, res.stderr, res.code, res.timedOut),
           textWithoutFiles: "已发出回复。"
@@ -1169,20 +1182,11 @@ var host_default = defineHostModule({
         const hasUser = validOpenId(args.user_id);
         if (hasChat === hasUser) throw new Error("请仅提供 chat_id（oc_ 开头）或 user_id（ou_ 开头）之一。");
         const as = args.as === "user" ? "user" : "bot";
-        const bodyFlag = args.format === "markdown" ? "--markdown" : "--text";
         const chosenProfile = resolveToolProfile(args.profile, defaultToolProfile);
-        const cliArgs = [
-          "im",
-          "+messages-send",
-          "--as",
-          as,
-          ...hasChat ? ["--chat-id", args.chat_id.trim()] : ["--user-id", args.user_id.trim()],
-          bodyFlag,
-          "-",
-          "--idempotency-key",
-          randomUUID()
-        ];
-        const res = await runLark((name) => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: text });
+        const body = toolMessageBody(text, args.format === "markdown" ? "markdown" : "text");
+        const destination = hasChat ? ["--chat-id", args.chat_id.trim()] : ["--user-id", args.user_id.trim()];
+        const cliArgs = ["im", "+messages-send", "--as", as, ...destination, ...body.flags, "--idempotency-key", randomUUID()];
+        const res = await runLark((name) => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: body.input });
         return {
           text: formatCliOutput(res.stdout, res.stderr, res.code, res.timedOut),
           textWithoutFiles: "已发送消息。"

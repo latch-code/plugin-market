@@ -2,7 +2,7 @@
   "formatVersion": 2,
   "id": "lark",
   "name": "飞书 / Lark",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "把飞书或 Lark 机器人连接到个人 Agent，在私聊和群里的 @ 中对话，并在 Latch 查看往来消息。",
   "requires": {
     "appSdk": "^1"

@@ -1,5 +1,6 @@
 // The Host retains this binding for the original input only. A draft contributes just its text.
 import { createHash } from 'node:crypto'
+import { messageBody, type ReplyFormat } from './message-format.ts'
 import {
   chatLabel, cleanText, parseBotOpenId, profileArgs, resolveReplyProfile, validChatId, validMessageId,
   validOpenId, type LarkRoute, type QueuedLarkEvent,
@@ -23,7 +24,7 @@ export interface SourceReplyInput {
   authorize(): void
 }
 
-export type SourceReplyResult = { status: 'sent'; receipt: string } | { status: 'unknown' | 'unavailable' }
+export type SourceReplyResult = { status: 'sent'; receipt: string; format: ReplyFormat } | { status: 'unknown' | 'unavailable' }
 type Result = { code: number | null; signal: string | null; timedOut: boolean; stdout: string }
 type Invoke = (args: readonly string[], options: { signal: AbortSignal; input?: string }) => Promise<Result>
 
@@ -95,12 +96,8 @@ export async function sendSourceReply(
   }
 
   try {
-    // Raw text in the API JSON keeps the reviewed string intact, including whitespace and literal
-    // @mentions. The message body travels on stdin. The operation ID is stable across Host restarts.
-    const data = {
-      msg_type: 'text', content: JSON.stringify({ text }), uuid: operationId,
-      ...(target.thread === 'true' ? { reply_in_thread: true } : {}),
-    }
+    const { msg_type, content, format } = messageBody(text, 'auto')
+    const data = { msg_type, content, uuid: operationId, ...(target.thread === 'true' ? { reply_in_thread: true } : {}) }
     const result = await invoke([
       ...profileArgs(target.app), 'api', 'POST', `/open-apis/im/v1/messages/${target.message}/reply`,
       '--as', 'bot', '--data', '-', '--format', 'json',
@@ -109,7 +106,7 @@ export async function sendSourceReply(
       const response = JSON.parse(result.stdout) as { ok?: unknown; data?: { message_id?: unknown; chat_id?: unknown } } | null
       const receipt = response?.data?.message_id
       if (response?.ok === true && typeof receipt === 'string' && validMessageId(receipt) && receipt !== target.message && response.data?.chat_id === target.chat) {
-        return { status: 'sent', receipt }
+        return { status: 'sent', receipt, format }
       }
     }
   } catch {

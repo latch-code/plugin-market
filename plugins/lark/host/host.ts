@@ -2,7 +2,7 @@
 // - Supports N lark-cli accounts/profiles routed to M Latch Personal Agents via per-route
 //   scope & chat/sender allowlists, pushing active profile targets to the managed `bridge` service.
 // - Registers explicit, bounded, profile-aware `lark-cli` tools using verified 1.0 flags
-//   (`--idempotency-key`, stdin body piping to prevent `@file` reads, and `--concise` context).
+//   (stdin API bodies for idempotent writes, and `--concise` for context reads).
 // - Exposes `status` (including read-only `event consume --dry-run` preflight) and `testTrigger`
 //   methods for the format-2 settings page (`src/settings.tsx`).
 import { randomUUID } from 'node:crypto'
@@ -10,6 +10,7 @@ import { userInfo } from 'node:os'
 import { dirname } from 'node:path'
 import { defineHostModule, type PluginContext } from '@latch-code/plugin-sdk'
 import { runCommand } from '@latch-code/plugin-sdk/node'
+import { toolMessageBody } from './message-format.ts'
 import { sendSourceReply, sourceReply, type SourceReply, type SourceReplyInput, type SourceReplyResult } from './source-reply.ts'
 import type { AggregateBridgeState, ProfileWorkerSnapshot } from '../service/bridge.ts'
 import {
@@ -723,23 +724,12 @@ export default defineHostModule({
         const text = cleanText(args.text, 4000)
         if (!text) throw new Error('回复内容不能为空。')
         const as = args.as === 'user' ? 'user' : 'bot'
-        const bodyFlag = args.format === 'markdown' ? '--markdown' : '--text'
         const chosenProfile = resolveToolProfile(args.profile, defaultToolProfile)
-        // Pipe message body via stdin (`-`) so values starting with `@` are NEVER interpreted as `@file` paths.
-        const cliArgs = [
-          'im',
-          '+messages-reply',
-          '--as',
-          as,
-          '--message-id',
-          args.message_id.trim(),
-          bodyFlag,
-          '-',
-          '--idempotency-key',
-          randomUUID(),
-        ]
+        const body = toolMessageBody(text, args.format === 'markdown' ? 'markdown' : 'text')
+        const cliArgs = ['im', '+messages-reply', '--as', as, '--message-id', args.message_id.trim(),
+          ...body.flags, '--idempotency-key', randomUUID()]
         if (args.reply_in_thread === true) cliArgs.push('--reply-in-thread')
-        const res = await runLark(name => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: text })
+        const res = await runLark(name => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: body.input })
         return {
           text: formatCliOutput(res.stdout, res.stderr, res.code, res.timedOut),
           textWithoutFiles: '已发出回复。',
@@ -789,21 +779,11 @@ export default defineHostModule({
         const hasUser = validOpenId(args.user_id)
         if (hasChat === hasUser) throw new Error('请仅提供 chat_id（oc_ 开头）或 user_id（ou_ 开头）之一。')
         const as = args.as === 'user' ? 'user' : 'bot'
-        const bodyFlag = args.format === 'markdown' ? '--markdown' : '--text'
         const chosenProfile = resolveToolProfile(args.profile, defaultToolProfile)
-        // Pipe message body via stdin (`-`) so values starting with `@` are NEVER interpreted as `@file` paths.
-        const cliArgs = [
-          'im',
-          '+messages-send',
-          '--as',
-          as,
-          ...(hasChat ? ['--chat-id', (args.chat_id as string).trim()] : ['--user-id', (args.user_id as string).trim()]),
-          bodyFlag,
-          '-',
-          '--idempotency-key',
-          randomUUID(),
-        ]
-        const res = await runLark(name => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: text })
+        const body = toolMessageBody(text, args.format === 'markdown' ? 'markdown' : 'text')
+        const destination = hasChat ? ['--chat-id', (args.chat_id as string).trim()] : ['--user-id', (args.user_id as string).trim()]
+        const cliArgs = ['im', '+messages-send', '--as', as, ...destination, ...body.flags, '--idempotency-key', randomUUID()]
+        const res = await runLark(name => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: body.input })
         return {
           text: formatCliOutput(res.stdout, res.stderr, res.code, res.timedOut),
           textWithoutFiles: '已发送消息。',

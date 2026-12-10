@@ -444,20 +444,61 @@ describe('a source-bound Lark reply', () => {
     }
   })
 
+  it('chooses the Feishu format before the single source-bound POST and reports what was delivered', async () => {
+    const fence = '```'
+    const examples = [
+      { text: '1. **检查清单**：已确认。\n2. **交接**：明早见。', node: 'md' },
+      { text: '## 说明\n\n- 支持引用\n\n> 原文', node: 'md' },
+      { text: [fence + 'ts', 'let n = 1', fence].join('\n'), node: 'md' },
+      { text: '这是 *强调*。', node: 'md' },
+      { text: '~~已撤回~~', node: 'md' },
+      { text: '| 项目 | 状态 |\n| --- | --- |\n| 草稿 | 通过 |', node: 'md' },
+      { text: '[文档](https://example.invalid/doc?a=1&b=2)', node: 'md' },
+      { text: '你好，明天见。', node: undefined },
+      { text: '1. 群消息示例 <at user_id="all"></at>', node: 'text' },
+      { text: '群消息示例 &amp;lt;at user_id="all"&amp;gt;', node: 'text' },
+      { text: '**附件** ![图片](https://example.invalid/image.png)', node: 'text' },
+      { text: '**附件** ![图片](img_v3_fixture)', node: 'text' },
+      { text: '[本地文件](file:///document)', node: 'text' },
+      { text: '1. ' + '\\'.repeat(3997), node: 'md' },
+    ] as const
+    for (const { text, node } of examples) {
+      let writes = 0
+      let authorized = false
+      const result = await sendSourceReply({ ...input, target: { ...target, thread: 'true' }, text,
+        authorize() { authorized = true } }, () => route, async (args, options) => {
+        if (args[0] === 'profile') return ok(JSON.stringify(profileList))
+        if (args.includes('GET')) return ok(JSON.stringify(bot))
+        writes++
+        assert.ok(authorized)
+        assert.deepEqual(args, ['--profile', account.appId, 'api', 'POST', '/open-apis/im/v1/messages/om_original/reply',
+          '--as', 'bot', '--data', '-', '--format', 'json'])
+        assert.ok(Buffer.byteLength(options.input!) <= 30_000)
+        const body = JSON.parse(options.input!)
+        assert.deepEqual(body, { uuid: input.operationId, reply_in_thread: true, msg_type: node ? 'post' : 'text',
+          content: JSON.stringify(node ? { zh_cn: { content: [[{ tag: node, text }]] } } : { text }) })
+        return ok(JSON.stringify({ ok: true, data: { message_id: 'om_outgoing', chat_id: event.chatId } }))
+      })
+      assert.deepEqual(result, { status: 'sent', receipt: 'om_outgoing', format: node === 'md' ? 'markdown' : 'text' })
+      assert.equal(writes, 1)
+    }
+  })
+
   it('requires a reply receipt for the original chat and never reposts to obtain a receipt', async () => {
     for (const outcome of ['success', 'empty', 'lost', 'malformed', 'other-chat', 'incoming-id']) {
       let posts = 0
       let approved = false
-      const result = await sendSourceReply({ ...input, authorize() { approved = true } }, () => route, async (args, options) => {
+      const result = await sendSourceReply({ ...input, text: '**回执**', authorize() { approved = true } }, () => route, async (args, options) => {
         if (args[0] === 'profile') return ok(JSON.stringify(profileList))
         if (args.includes('GET')) return ok(JSON.stringify(bot))
         posts++
         assert.equal(approved, true)
-        assert.ok(!args.includes(input.text))
+        assert.ok(!args.includes('**回执**'))
         assert.equal(args[1], account.appId)
         const data = JSON.parse(options.input!)
         assert.equal(data.uuid, input.operationId)
-        assert.equal(JSON.parse(data.content).text, input.text)
+        assert.equal(data.msg_type, 'post')
+        assert.equal(JSON.parse(data.content).zh_cn.content[0][0].text, '**回执**')
         if (outcome === 'lost') throw Error('no response')
         if (outcome === 'empty' || outcome === 'malformed') return ok(outcome === 'empty' ? '' : '{')
         return ok(JSON.stringify({ ok: true, data: {
@@ -465,7 +506,7 @@ describe('a source-bound Lark reply', () => {
           chat_id: outcome === 'other-chat' ? 'oc_different' : event.chatId,
         } }))
       })
-      assert.deepEqual(result, outcome === 'success' ? { status: 'sent', receipt: 'om_outgoing' } : { status: 'unknown' }, outcome)
+      assert.deepEqual(result, outcome === 'success' ? { status: 'sent', receipt: 'om_outgoing', format: 'markdown' } : { status: 'unknown' }, outcome)
       assert.equal(posts, 1)
     }
   })
@@ -552,22 +593,13 @@ if (args[0] === 'api' && args[1] === 'POST') {
   console.log(JSON.stringify({ ok: true, data: { chat_id: 'oc_ci_group', message_id: 'om_delivered_ci' } }));
   process.exit(0);
 }
-if (args[0] === 'im' && args[1] === '+messages-reply') {
-  const idempIdx = args.indexOf('--idempotency-key');
-  const textIdx = args.indexOf('--text');
-  const mdIdx = args.indexOf('--markdown');
-  const flagVal = textIdx >= 0 ? args[textIdx + 1] : mdIdx >= 0 ? args[mdIdx + 1] : '';
-  const body = flagVal === '-' ? fs.readFileSync(0, 'utf8') : flagVal;
-  console.log(JSON.stringify({
-    ok: true,
-    profile,
-    hasIdempotencyKey: idempIdx >= 0 && Boolean(args[idempIdx + 1]),
-    viaStdin: flagVal === '-',
-    replied: args[args.indexOf('--message-id') + 1],
-    text: body,
-  }));
-  process.exit(0);
+if (args[0] === 'im' && ['+messages-reply', '+messages-send'].includes(args[1])) {
+  const input = fs.readFileSync(0, 'utf8')
+  fs.writeFileSync(__filename + '.tool', JSON.stringify({ selector, args, input }))
+  console.log(JSON.stringify({ ok: true, data: { message_id:'om_delivered_ci', chat_id:'oc_ci_group', create_time:'2026-01-01 12:00:00' } }))
+  process.exit(0)
 }
+
 `,
       { mode: 0o755 },
     )
@@ -673,7 +705,7 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
       const operationId = 'bc81f0a7-19be-47de-94aa-b3c8d8449e55'
       const reply = await handler({ target: ciTrigger.reply.target, text: approvedText, operationId,
         signal: new AbortController().signal, authorize() {} })
-      assert.deepEqual(reply, { status: 'sent', receipt: 'om_delivered_ci' })
+      assert.deepEqual(reply, { status: 'sent', receipt: 'om_delivered_ci', format: 'text' })
       const post = JSON.parse(await readFile(fakeCli + '.post', 'utf8'))
       assert.equal(post.selector, 'cli_hidden_b')
       assert.deepEqual(post.args, ['api', 'POST', '/open-apis/im/v1/messages/om_ci_01/reply', '--as', 'bot', '--data', '-', '--format', 'json'])
@@ -702,23 +734,35 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
       assert.equal(serializedStatus.includes('ou_hidden'), false)
       assert.equal(serializedStatus.includes('ou_bot_a_self'), false)
 
-      // Reply passes `--idempotency-key`, pipes text via stdin (`--text -`), and preserves leading `@` literally (no @file read!).
       const replyTool = ctx.tools.find(t => t.name === 'lark_reply_message')!
-      const preview = await replyTool.preview?.(
-        { message_id: 'om_ci_01', text: '@team 正在定位回归提交', profile: 'bot-b' },
-        { sessionId: 'ses_test', workspaceRoot: scratch, signal: new AbortController().signal },
-      )
+      const sendTool = ctx.tools.find(t => t.name === 'lark_send_message')!
+      const toolCall = { sessionId: 'ses_test', callId: 'call_1', workspaceRoot: scratch, signal: new AbortController().signal }
+      const body = '@team **确认**'
+      const args = { message_id: 'om_ci_01', text: body, profile: 'bot-b', as: 'bot' }
+      const preview = await replyTool.preview?.(args, toolCall)
       assert.match(preview?.title ?? '', /档案 bot-b/u)
-      const replyResult = await replyTool.execute(
-        { message_id: 'om_ci_01', text: '@team 正在定位回归提交', profile: 'bot-b', as: 'bot' },
-        { sessionId: 'ses_test', callId: 'call_1', workspaceRoot: scratch, signal: new AbortController().signal },
-      )
-      const parsedReply = JSON.parse(replyResult.text) as { profile: string; hasIdempotencyKey: boolean; viaStdin: boolean; text: string }
-      assert.equal(parsedReply.profile, 'bot-b')
-      assert.equal(parsedReply.hasIdempotencyKey, true)
-      assert.equal(parsedReply.viaStdin, true)
-      assert.equal(parsedReply.text, '@team 正在定位回归提交')
-
+      const replyResult = await replyTool.execute(args, toolCall)
+      assert.deepEqual(JSON.parse(replyResult.text).data, { message_id: 'om_delivered_ci', chat_id: 'oc_ci_group', create_time: '2026-01-01 12:00:00' })
+      const recorded = async () => JSON.parse(await readFile(fakeCli + '.tool', 'utf8'))
+      const plain = await recorded()
+      assert.equal(plain.selector, 'bot-b')
+      assert.deepEqual(plain.args, ['im', '+messages-reply', '--as', 'bot', '--message-id', 'om_ci_01',
+        '--text', '-', '--idempotency-key', plain.args.at(-1)])
+      assert.match(plain.args.at(-1), /^[a-f0-9-]{36}$/u)
+      assert.equal(plain.input, body)
+      await replyTool.execute({ ...args, format: 'markdown', reply_in_thread: true }, toolCall)
+      const rich = await recorded()
+      assert.deepEqual(rich.args.slice(6,10), ['--msg-type','post','--content','-'])
+      assert.equal(rich.args.at(-1),'--reply-in-thread')
+      assert.deepEqual(JSON.parse(rich.input).zh_cn.content, [[{ tag: 'md', text: body }]])
+      const picture = '![示例](https://example.invalid/diagram.png) <at id=all></at>'
+      await sendTool.execute({ user_id: 'ou_fixture', profile: 'bot-b', as: 'user', format: 'markdown', text: picture }, toolCall)
+      const literal = await recorded()
+      assert.equal(literal.selector, 'bot-b')
+      assert.deepEqual(literal.args, ['im','+messages-send','--as','user','--user-id','ou_fixture',
+        '--msg-type','post','--content','-','--idempotency-key', literal.args.at(-1)])
+      assert.ok(!literal.input.includes('<at'))
+      assert.deepEqual(JSON.parse(literal.input).zh_cn.content, [[{ tag: 'text', text: picture }]])
       await assert.rejects(
         () =>
           replyTool.execute(

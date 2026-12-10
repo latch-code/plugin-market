@@ -12,7 +12,7 @@
 | [发布清单面板](plugins/release-review/) | `release-review` | 1.0.2 | 会话面板 · 工具 · 技能 | 在内置 Agent 会话旁勾选发布条件，写入草稿交给 Agent 核对。工具只汇总传入的清单，不做核实。 | 可信本机代码：以 Host 权限运行的 Host 模块，以及与工作台页面同权的 React 面板。应用前需在 Mac 上确认。 |
 | [发布检查记录](plugins/release-check/) | `release-check` | 1.0.3 | 应用页面 | 在新会话中为项目发起发布检查，留存每项的结果、证据和备注。 | 隔离页面，能力为 `tasks.read`、任意项目的 `tasks.start`、`tasks.readOwn` 和 `storage`（plugin、project）。它开始的会话使用项目默认权限。授予这些能力需在 Mac 上确认。 |
 | [上下文](plugins/context-insights/) | `context-insights` | 1.2.1 | 会话面板 | 查看窗口还剩多少 tokens、哪一轮增长最多，以及各工具的调用占比。 | 与工作台页面同权的可信 React 面板。读取工作台提供的当前会话上下文统计与回合跳转。应用前需在 Mac 上确认。 |
-| [飞书 / Lark](plugins/lark/) | `lark` | 1.3.0 | 工具 · 技能 · 设置页 | 用官方 `lark-cli` 把机器人接到个人 Agent，就能私聊或在群里 @ 它。支持直接回复的 Latch 默认回到原对话，也可为单个对话改为先审后发。 | 可信本机 Host 模块、回环桥接服务与隔离设置页（`plugin.methods`、`plugin.settings`）。只调用你已登录的 `lark-cli`，不读取凭据文件。应用前需在 Mac 上确认。 |
+| [飞书 / Lark](plugins/lark/) | `lark` | 1.3.1 | 工具 · 技能 · 设置页 | 用官方 `lark-cli` 把机器人接到个人 Agent，就能私聊或在群里 @ 它。支持直接回复的 Latch 默认回到原对话，也可为单个对话改为先审后发。 | 可信本机 Host 模块、回环桥接服务与隔离设置页（`plugin.methods`、`plugin.settings`）。只调用你已登录的 `lark-cli`，不读取凭据文件。应用前需在 Mac 上确认。 |
 
 ## 安装
 
