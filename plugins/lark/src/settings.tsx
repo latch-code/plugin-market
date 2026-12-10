@@ -45,6 +45,7 @@ interface LarkRoute {
   enabled: boolean
   profile?: string
   agentId: string
+  sourceReply?: true
   scope: ChatScope
   allowedChatIds?: string
   allowedSenderIds?: string
@@ -54,6 +55,7 @@ interface ProfileWorkerStatus {
   profile?: string
   scope: ChatScope
   state: 'connecting' | 'listening' | 'restarting' | 'login-required'
+  replyReady?: boolean
   received: number
   filtered: number
   lastEventAt?: string
@@ -84,6 +86,8 @@ interface LarkStatus {
     acked: number
     lastEventAt?: string
   }
+  conversationReplies?: true
+  sourceReplySupport?: boolean
   triggerSupport: boolean
   agents: AgentTarget[]
   lastTrigger?: {
@@ -103,6 +107,7 @@ interface RouteDraft {
   profile: string
   customProfile: string
   agentId: string
+  sourceReply?: true
   scope: ChatScope
   allowedChatIds: string
   allowedSenderIds: string
@@ -184,6 +189,8 @@ const PREVIEW_STATUS: LarkStatus = {
     acked: 0,
   },
   triggerSupport: true,
+  sourceReplySupport: true,
+  conversationReplies: true,
   agents: [
     {
       id: 'agt_preview_chief',
@@ -1209,6 +1216,7 @@ function Settings({ latch, ui }: PageProps) {
       ...(route.profile ? { profile: route.profile } : {}),
       agentId: route.agentId,
       scope: route.scope,
+      ...(route.sourceReply ? { sourceReply: true as const } : {}),
       ...(route.allowedChatIds ? { allowedChatIds: route.allowedChatIds } : {}),
       ...(route.allowedSenderIds ? { allowedSenderIds: route.allowedSenderIds } : {}),
     }))
@@ -1237,6 +1245,13 @@ function Settings({ latch, ui }: PageProps) {
         void refresh(true)
       },
     )
+  }
+
+  function openTopic(sessionId: string) {
+    void latch.nav.openSession(sessionId).catch(cause => {
+      setError(cause instanceof AppBridgeError && (cause.code === 'forbidden' || cause.code === 'not-found')
+        ? '请从「我的 Agent」的「外部消息」打开有权查看的话题。' : failure(cause))
+    })
   }
 
   async function sendTest(route?: LarkRoute) {
@@ -1295,12 +1310,13 @@ function Settings({ latch, ui }: PageProps) {
   const enabledRoutes = routes.filter(route => route.enabled)
   const validEnabledRoutes = enabledRoutes.filter(route => {
     const agent = agentsById.get(route.agentId)
-    return Boolean(agent && agent.available && agent.canTrigger)
+    return Boolean(agent && agent.available && agent.canTrigger && (!route.sourceReply || status?.sourceReplySupport))
   })
   const uniqueActiveProfiles = new Set(validEnabledRoutes.map(route => route.profile ?? ''))
   const uniqueActiveAgents = new Set(validEnabledRoutes.map(route => route.agentId))
 
   const step1Done = status.cli.installed
+  const recentTopic = status.lastTrigger?.ok ? status.lastTrigger.sessionId : undefined
   const step2Done = step1Done && (status.cli.botReady === true || profiles.some(p => p.botReady === true))
   const step3Done = validEnabledRoutes.length > 0
   const bridgeListening = status.bridge?.state === 'listening' || status.bridge?.state === 'partial'
@@ -1316,9 +1332,14 @@ function Settings({ latch, ui }: PageProps) {
   const stepState = (n: number, done: boolean): 'done' | 'active' | 'pending' => (done ? 'done' : activeStep === n ? 'active' : 'pending')
 
   const serviceBadge = service ? SERVICE_STATES[service.state] : undefined
-  const bridgeSummary = status.bridge
-    ? BRIDGE_STATES[status.bridge.state] ?? status.bridge.state
-    : service?.error ?? '等待启动'
+  const bridgeState = status.bridge ? BRIDGE_STATES[status.bridge.state] ?? status.bridge.state : service?.error ?? '等待启动'
+  const pendingEvents = status.bridge ? status.bridge.queued + status.bridge.leased : 0
+  const dropped = status.bridge?.dropped ?? 0
+  const bridgeSummary = [
+    bridgeState,
+    ...(pendingEvents ? [`有 ${pendingEvents} 条来信等待投递或确认，重启桥接可能丢失这些来信`] : []),
+    ...(dropped ? [`本次运行中队列已满导致 ${dropped} 次入队失败，请在飞书原会话核对`] : []),
+  ].join(' · ')
 
   const listeningWorkers = (status.bridge?.profiles ?? []).filter(w => w.state === 'listening').length
   const totalWorkers = status.bridge?.profiles.length ?? 0
@@ -1341,6 +1362,7 @@ function Settings({ latch, ui }: PageProps) {
       customProfile: '',
       agentId: firstValidAgent,
       scope: 'p2p',
+      ...(status?.sourceReplySupport ? { sourceReply: true as const } : {}),
       allowedChatIds: '',
       allowedSenderIds: '',
       enabled: true,
@@ -1359,6 +1381,7 @@ function Settings({ latch, ui }: PageProps) {
       customProfile: !isKnown && route.profile ? route.profile : '',
       agentId: route.agentId,
       scope: route.scope,
+      ...(route.sourceReply ? { sourceReply: true as const } : {}),
       allowedChatIds: route.allowedChatIds ?? '',
       allowedSenderIds: route.allowedSenderIds ?? '',
       enabled: route.enabled,
@@ -1396,6 +1419,7 @@ function Settings({ latch, ui }: PageProps) {
       ...(chosenProfile ? { profile: chosenProfile } : {}),
       agentId: draft.agentId,
       scope: draft.scope,
+      ...(draft.sourceReply ? { sourceReply: true as const } : {}),
       ...(chatTokens.length > 0 ? { allowedChatIds: [...new Set(chatTokens)].join(', ') } : {}),
       ...(senderTokens.length > 0 ? { allowedSenderIds: [...new Set(senderTokens)].join(', ') } : {}),
     }
@@ -1527,6 +1551,25 @@ function Settings({ latch, ui }: PageProps) {
           />
         </div>
 
+        <div className="lk-field-group">
+          <div className="lk-inline-row">
+            <span className="lk-field-label">通过 Latch 回复原消息</span>
+            <ui.Switch
+              label="通过 Latch 回复原消息"
+              checked={draft.sourceReply === true}
+              disabled={preview || saving || (!draft.sourceReply && !status?.sourceReplySupport)}
+              onChange={checked => setDraft(cur => (cur ? { ...cur, sourceReply: checked ? true : undefined } : cur))}
+            />
+          </div>
+          <span className="lk-step-desc">
+            {status?.conversationReplies
+              ? '默认先审后发。收到私聊或群内 @ 后，可在回复详情里为该对话开启直接回复。'
+              : status?.sourceReplySupport
+              ? '在话题中审阅完整草稿，用接收消息的机器人回复这条消息。'
+              : '更新 Latch Host 后可使用原消息回复。'}
+          </span>
+        </div>
+
         <div className="lk-fold">
           <button
             type="button"
@@ -1568,7 +1611,7 @@ function Settings({ latch, ui }: PageProps) {
         {draftError ? <ui.Notice tone="error">{draftError}</ui.Notice> : null}
 
         <div className="lk-inline-row">
-          <span className="lk-step-desc">回复自动沿用对应账号，外发消息默认经你在 Latch 确认。</span>
+
           <div className="lk-actions">
             <ui.Button size="sm" variant="ghost" disabled={saving} onClick={() => setDraft(null)}>
               取消
@@ -1591,6 +1634,17 @@ function Settings({ latch, ui }: PageProps) {
       const senderCount = route.allowedSenderIds ? splitTokens(route.allowedSenderIds).length : 0
       const brandLabel = formatBrand(prof?.brand ?? (!route.profile ? status?.cli.brand : undefined))
       const blockReason = route.enabled ? agentBlockHint(agent) : undefined
+      const worker = workerByKey.get(route.profile ?? '')
+      const workerState = worker?.state
+      let replyStatus = '已选接收，原消息回复未启用'
+      if (route.sourceReply) {
+        if (!status?.sourceReplySupport) replyStatus = '需更新 Host 才能投递'
+        else if (workerState === 'login-required' || (workerState === 'listening' && worker?.replyReady === false)) replyStatus = '需核实机器人身份'
+        else if (workerState === 'listening' && worker?.replyReady && route.enabled && !blockReason) replyStatus = status.conversationReplies ? '按会话设置回复原消息' : '可审批后回复原消息'
+        else replyStatus = '已选原消息回复，待就绪'
+      } else if (agent?.harnessId === 'standard') {
+        replyStatus = '按内置 Harness 的工具设置回复'
+      }
       return (
         <div key={route.id} className="lk-route" data-disabled={!route.enabled ? 'true' : undefined}>
           <div className="lk-route-top">
@@ -1626,6 +1680,7 @@ function Settings({ latch, ui }: PageProps) {
           <div className="lk-route-bottom">
             <div className="lk-route-meta">
               <span>{SCOPE_LABELS[route.scope]}</span>
+              <span>{replyStatus}</span>
               {chatCount > 0 ? <span className="lk-tag">限定 {chatCount} 个会话</span> : null}
               {senderCount > 0 ? <span className="lk-tag">限定 {senderCount} 位成员</span> : null}
               {route.scope !== 'p2p' && chatCount === 0 && senderCount === 0 ? (
@@ -1821,6 +1876,9 @@ function Settings({ latch, ui }: PageProps) {
                     {status.lastTrigger ? `最近触发：${status.lastTrigger.message}` : '关闭后将暂停所有账号的事件长连接'}
                   </span>
                 </div>
+                {recentTopic && !preview && (
+                  <ui.Button size="sm" variant="ghost" onClick={() => openTopic(recentTopic)}>查看话题</ui.Button>
+                )}
                 <ui.Switch
                   label="接收消息总开关"
                   checked={inboundEnabled}

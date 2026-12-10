@@ -4,7 +4,7 @@
 // consumer per active configured account/profile, keeping stdin open (unbounded `event consume`
 // treats stdin EOF as shutdown) and verifying exact ready/loss diagnostics on stderr.
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -13,6 +13,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { pathToFileURL } from 'node:url'
 import {
   buildQueuedEventId,
+  buildThreadKey,
   cliEnvironment,
   MAX_PROFILES,
   normalizeForBot,
@@ -23,10 +24,12 @@ import {
   parseEventLine,
   profileArgs,
   profileKey,
+  resolveReplyProfile,
   PROGRAM,
   shouldForwardEvent,
   validProfile,
   widerScope,
+  type BoundLarkAccount,
   type BridgeProfileTarget,
   type ChatScope,
   type LarkMessageEvent,
@@ -55,6 +58,7 @@ export interface ProfileWorkerSnapshot {
   profile?: string
   scope: ChatScope
   state: WorkerState
+  replyReady?: boolean
   received: number
   filtered: number
   lastEventAt?: string
@@ -176,71 +180,93 @@ function createLineDecoder(limitBytes: number, onLine: (line: string) => void, o
   }
 }
 
+interface QueueEntry {
+  item: QueuedLarkEvent
+  thread: string
+  retryAt: number
+  retries: number
+  lease?: { until: number; id?: string }
+}
+
 export class EventQueue {
-  private readonly seen = new Set<string>()
-  private readonly seenOrder: string[] = []
-  private readonly pending: QueuedLarkEvent[] = []
-  private readonly leased = new Map<string, QueuedLarkEvent>()
+  // Pending and leased entries stay in arrival order and remain deduplicated until acknowledged.
+  private readonly entries = new Map<string, QueueEntry>()
+  private readonly settled = new Set<string>()
+  private readonly now: () => number
   received = 0
   filtered = 0
   dropped = 0
   acked = 0
   lastEventAt?: string
 
+  constructor(now: () => number = Date.now) {
+    this.now = now
+  }
+
+  private remember(id: string): void {
+    this.settled.add(id)
+    if (this.settled.size > MAX_SEEN) this.settled.delete(this.settled.values().next().value!)
+  }
+
   push(
     event: LarkMessageEvent,
     scope: ChatScope,
     profile?: string,
     botOpenId?: string,
-  ): 'enqueued' | 'filtered' | 'duplicate' {
+    account?: BoundLarkAccount,
+  ): 'enqueued' | 'filtered' | 'duplicate' | 'full' {
     const id = buildQueuedEventId(profile, event.messageId)
-    if (this.seen.has(id)) return 'duplicate'
-    this.seen.add(id)
-    this.seenOrder.push(id)
-    if (this.seenOrder.length > MAX_SEEN) {
-      const oldest = this.seenOrder.shift()
-      if (oldest) this.seen.delete(oldest)
-    }
+    if (this.entries.has(id) || this.settled.has(id)) return 'duplicate'
     this.received++
     const normalized = normalizeForBot(event, botOpenId)
     if (!shouldForwardEvent(normalized, { scope, ...(botOpenId ? { botOpenId } : {}) })) {
       this.filtered++
+      this.remember(id)
       return 'filtered'
     }
-    if (this.pending.length >= MAX_QUEUE) {
-      this.pending.shift()
+    // Leave accepted work intact. A platform redelivery of a rejected event can still enter later.
+    if (this.entries.size >= MAX_QUEUE) {
       this.dropped++
+      return 'full'
     }
     const cleanProfile = validProfile(profile)
-    this.pending.push({ id, ...(cleanProfile ? { profile: cleanProfile } : {}), event: normalized })
-    this.lastEventAt = new Date().toISOString()
+    const receivedAt = new Date(this.now()).toISOString()
+    const item = { id, receivedAt, ...(cleanProfile ? { profile: cleanProfile } : {}), event: normalized, ...(account ? { account } : {}) }
+    this.entries.set(id, { item, thread: buildThreadKey(normalized, cleanProfile), retryAt: 0, retries: 0 })
+    this.lastEventAt = receivedAt
     return 'enqueued'
   }
 
-  pull(limit: number): QueuedLarkEvent[] {
+  pull(limit: number, leaseIds = false): QueuedLarkEvent[] {
+    const now = this.now()
     const count = Math.max(1, Math.min(limit, 16))
-    const batch = this.pending.splice(0, count)
-    for (const item of batch) this.leased.set(item.id, item)
+    const batch: QueuedLarkEvent[] = []
+    const threads = new Set<string>()
+    for (const entry of this.entries.values()) {
+      if (threads.has(entry.thread)) continue
+      threads.add(entry.thread)
+      if (entry.retryAt > now || (entry.lease && entry.lease.until > now)) continue
+      const leaseId = leaseIds ? randomUUID() : undefined
+      entry.lease = { until: now + 60_000, ...(leaseId ? { id: leaseId } : {}) }
+      batch.push({ ...entry.item, ...(leaseId ? { leaseId } : {}) })
+      if (batch.length >= count) break
+    }
     return batch
   }
 
-  ack(ids: readonly string[], requeue = false): number {
+  ack(ids: readonly string[], requeue = false, leaseId?: string): number {
+    const now = this.now()
     let count = 0
     for (const rawId of ids) {
-      let key = rawId
-      let item = this.leased.get(key)
-      if (!item) {
-        // Fallback for callers acknowledging by bare `messageId` on default profile.
-        const fallbackKey = `:${rawId}`
-        item = this.leased.get(fallbackKey)
-        if (item) key = fallbackKey
-      }
-      if (!item) continue
-      this.leased.delete(key)
+      // Old callers may acknowledge the default profile using the bare message ID.
+      const entry = this.entries.get(rawId) ?? this.entries.get(`:${rawId}`)
+      if (!entry?.lease || entry.lease.id !== leaseId || entry.lease.until <= now) continue
       if (requeue) {
-        if (this.pending.length < MAX_QUEUE) this.pending.unshift(item)
-        else this.dropped++
+        entry.lease = undefined
+        entry.retryAt = now + Math.min(60_000, 2000 * 2 ** Math.min(entry.retries++, 5))
       } else {
+        this.entries.delete(entry.item.id)
+        this.remember(entry.item.id)
         this.acked++
       }
       count++
@@ -249,13 +275,12 @@ export class EventQueue {
   }
 
   stats() {
+    const now = this.now()
+    let leased = 0
+    for (const entry of this.entries.values()) if (entry.lease && entry.lease.until > now) leased++
     return {
-      queued: this.pending.length,
-      leased: this.leased.size,
-      received: this.received,
-      filtered: this.filtered,
-      dropped: this.dropped,
-      acked: this.acked,
+      queued: this.entries.size - leased, leased,
+      received: this.received, filtered: this.filtered, dropped: this.dropped, acked: this.acked,
       ...(this.lastEventAt ? { lastEventAt: this.lastEventAt } : {}),
     }
   }
@@ -269,10 +294,11 @@ export interface BridgeHandle {
 interface ProfileWorker {
   readonly key: string
   readonly profile?: string
+  sourceReply?: true
+  receiveUnbound?: true
+  replyReady?: boolean
   scope: ChatScope
   state: WorkerState
-  /** In-memory only: bot's own open_id for exact @mention matching and echo suppression. */
-  botOpenId?: string
   child?: ChildProcessWithoutNullStreams
   killTimer?: ReturnType<typeof setTimeout>
   readyTimer?: ReturnType<typeof setTimeout>
@@ -337,15 +363,18 @@ function parseConfigTargets(body: unknown, fallbackScope: ChatScope): { enabled?
     const byKey = new Map<string, BridgeProfileTarget>()
     for (const raw of record.targets) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
-      const item = raw as { profile?: unknown; scope?: unknown }
+      const item = raw as { profile?: unknown; scope?: unknown; sourceReply?: unknown; receiveUnbound?: unknown }
       const profile = validProfile(item.profile)
       const scope = normalizeScope(item.scope ?? fallbackScope)
       const key = profileKey(profile)
       const existing = byKey.get(key)
       if (existing) {
         existing.scope = widerScope(existing.scope, scope)
+        if (item.receiveUnbound === true || Boolean(existing.sourceReply) !== (item.sourceReply === true)) existing.receiveUnbound = true
+        if (item.sourceReply === true) existing.sourceReply = true
       } else if (byKey.size < MAX_PROFILES) {
-        byKey.set(key, { ...(profile ? { profile } : {}), scope })
+        byKey.set(key, { ...(profile ? { profile } : {}), scope, ...(item.sourceReply === true ? { sourceReply: true } : {}),
+          ...(item.receiveUnbound === true ? { receiveUnbound: true } : {}) })
       }
     }
     return { ...(enabled !== undefined ? { enabled } : {}), targets: [...byKey.values()] }
@@ -467,9 +496,14 @@ export async function startBridge(
     const gen = worker.generation
     worker.state = 'connecting'
 
+    const account = worker.sourceReply
+      ? resolveReplyProfile((await execLarkJson(command, ['profile', 'list'], env)) ?? '', worker.profile)
+      : undefined
+    // Use a stable selector even when the route follows the active default profile.
+    const selector = account?.appId ?? worker.profile
     let ready = false
     try {
-      ready = Boolean(await checkBotReady(worker.profile))
+      ready = Boolean(await checkBotReady(selector))
     } catch {
       ready = false
     }
@@ -480,19 +514,26 @@ export async function startBridge(
       return
     }
 
-    if (!worker.botOpenId) {
-      try {
-        worker.botOpenId = await resolveBotOpenId(worker.profile)
-      } catch {
-        worker.botOpenId = undefined
-      }
-      if (closing || !enabled || worker.generation !== gen || workers.get(worker.key) !== worker) return
+    let botOpenId: string | undefined
+    try {
+      botOpenId = await resolveBotOpenId(selector)
+    } catch {
+      botOpenId = undefined
+    }
+    if (closing || !enabled || worker.generation !== gen || workers.get(worker.key) !== worker) return
+    const bound = account && botOpenId ? { ...account, botOpenId } : undefined
+    worker.replyReady = Boolean(bound)
+    if (worker.sourceReply && !bound && !worker.receiveUnbound) {
+      worker.state = 'login-required'
+      scheduleWorkerStart(worker, LOGIN_RETRY_MS)
+      return
     }
 
-    const args = [...profileArgs(worker.profile), 'event', 'consume', EVENT_KEY, '--as', 'bot']
+    const args = [...profileArgs(selector), 'event', 'consume', EVENT_KEY, '--as', 'bot']
     // Keep stdin open (`pipe`): unbounded `lark-cli event consume` treats stdin EOF as a shutdown request.
     const child = spawn(command, args, { env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true })
     worker.child = child
+    if (worker.sourceReply && !bound) scheduleWorkerStart(worker, LOGIN_RETRY_MS)
     child.stdin.on('error', () => undefined)
 
     worker.readyTimer = setTimeout(() => {
@@ -521,11 +562,11 @@ export async function startBridge(
           markListening()
           const event = parseEventLine(line)
           if (!event) return
-          const outcome = queue.push(event, worker.scope, worker.profile, worker.botOpenId)
+          const outcome = queue.push(event, worker.scope, worker.profile, botOpenId, bound)
           if (outcome !== 'duplicate') {
             worker.received++
             if (outcome === 'filtered') worker.filtered++
-            else worker.lastEventAt = new Date().toISOString()
+            else if (outcome === 'enqueued') worker.lastEventAt = new Date().toISOString()
           }
         },
         () => restartWorkerOnFailure(worker, gen),
@@ -610,12 +651,17 @@ export async function startBridge(
       const existing = workers.get(key)
       if (existing) {
         existing.scope = target.scope
-        if (existing.state === 'login-required') void launchWorker(existing)
+        const changed = existing.sourceReply !== target.sourceReply || existing.receiveUnbound !== target.receiveUnbound
+        existing.sourceReply = target.sourceReply
+        existing.receiveUnbound = target.receiveUnbound
+        if (changed || existing.state === 'login-required') void launchWorker(existing)
       } else {
         const worker: ProfileWorker = {
           key,
           ...(target.profile ? { profile: target.profile } : {}),
           scope: target.scope,
+          ...(target.sourceReply ? { sourceReply: true } : {}),
+          ...(target.receiveUnbound ? { receiveUnbound: true } : {}),
           state: 'connecting',
           restartAttempt: 0,
           generation: 0,
@@ -651,6 +697,7 @@ export async function startBridge(
       ...(worker.profile ? { profile: worker.profile } : {}),
       scope: worker.scope,
       state: worker.state,
+      ...(worker.sourceReply ? { replyReady: worker.replyReady === true } : {}),
       received: worker.received,
       filtered: worker.filtered,
       ...(worker.lastEventAt ? { lastEventAt: worker.lastEventAt } : {}),
@@ -698,7 +745,8 @@ export async function startBridge(
             body && typeof body === 'object' && typeof (body as { limit?: unknown }).limit === 'number'
               ? (body as { limit: number }).limit
               : 8
-          sendJson(response, 200, { events: queue.pull(limit) })
+          const leaseIds = Boolean(body && typeof body === 'object' && (body as { leaseIds?: unknown }).leaseIds === true)
+          sendJson(response, 200, { events: queue.pull(limit, leaseIds) })
         })
         .catch(() => sendJson(response, 400, { error: 'invalid-request' }))
       return
@@ -707,10 +755,10 @@ export async function startBridge(
       void readJsonBody(request)
         .then(body => {
           const record =
-            body && typeof body === 'object' ? (body as { ids?: unknown; messageIds?: unknown; requeue?: unknown }) : {}
+            body && typeof body === 'object' ? (body as { ids?: unknown; messageIds?: unknown; requeue?: unknown; leaseId?: unknown }) : {}
           const rawList = Array.isArray(record.ids) ? record.ids : Array.isArray(record.messageIds) ? record.messageIds : []
           const ids = rawList.filter((item): item is string => typeof item === 'string')
-          const count = queue.ack(ids, record.requeue === true)
+          const count = queue.ack(ids, record.requeue === true, typeof record.leaseId === 'string' ? record.leaseId : undefined)
           sendJson(response, 200, { acked: count })
         })
         .catch(() => sendJson(response, 400, { error: 'invalid-request' }))

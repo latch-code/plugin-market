@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { createTestContext } from '@latch-code/plugin-sdk/testing'
 import plugin, { type LarkStatusView, type RuntimeAgentBridge, type RuntimeServiceConnection } from '../host/host.ts'
+import { sendSourceReply, sourceReply, type SourceReplyInput, type SourceReplyResult } from '../host/source-reply.ts'
 import { authorized, EventQueue, parseBridgeArgs, startBridge } from '../service/bridge.ts'
 import {
   buildBridgeTargets,
@@ -123,6 +124,8 @@ describe('Lark pure helpers & multi-account routing', () => {
     const json = serializeRoutes(routes)
     assert.deepEqual(parseRoutes(json), routes)
     assert.deepEqual(buildBridgeTargets(routes), [{ profile: 'bot-a', scope: 'mentions' }])
+    assert.deepEqual(buildBridgeTargets(routes.map((route, index) => index === 0 ? { ...route, sourceReply: true } : route)),
+      [{ profile: 'bot-a', scope: 'mentions', sourceReply: true, receiveUnbound: true }])
 
     const legacyMap: Record<string, unknown> = {
       targetAgentId: AGENT_1,
@@ -250,6 +253,50 @@ describe('Lark pure helpers & multi-account routing', () => {
     assert.equal(dirtyTitle, '飞书 / Lark 群聊 · 排查CI 失败')
   })
 
+  it('reclaims lost leases, rejects stale acknowledgements, and preserves order and arrival across retries', () => {
+    let now = Date.parse('2026-01-01T00:00:00.000Z')
+    const queue = new EventQueue(() => now)
+    const first = parseEventLine(JSON.stringify({ message_id: 'om_first', chat_id: 'oc_room', sender_id: 'ou_person' }))!
+    queue.push(first, 'p2p')
+    const [original] = queue.pull(4, true)
+    assert.ok(original?.leaseId)
+    queue.push({ ...first, messageId: 'om_second' }, 'p2p')
+    assert.deepEqual(queue.pull(4, true), [])
+    now += 60_000
+    assert.equal(queue.push(first, 'p2p'), 'duplicate')
+    const [reclaimed] = queue.pull(4, true)
+    assert.ok(reclaimed?.leaseId)
+    assert.notEqual(reclaimed.leaseId, original.leaseId)
+    assert.equal(reclaimed.receivedAt, original.receivedAt)
+    assert.equal(queue.ack([original.id], false, original.leaseId), 0)
+    assert.equal(queue.ack([reclaimed.id]), 0)
+    assert.equal(queue.ack([reclaimed.id], true, reclaimed.leaseId), 1)
+    assert.deepEqual(queue.pull(4, true), [])
+    queue.push({ ...first, messageId: 'om_other', chatId: 'oc_other' }, 'p2p')
+    const [other] = queue.pull(4, true)
+    assert.equal(other?.event.messageId, 'om_other')
+    queue.ack([other!.id], false, other!.leaseId)
+    now += 2000
+    const [retry] = queue.pull(4, true)
+    assert.equal(retry?.id, original.id)
+    assert.equal(retry?.receivedAt, original.receivedAt)
+    queue.ack([retry!.id], false, retry!.leaseId)
+    assert.equal(queue.pull(4, true)[0]?.event.messageId, 'om_second')
+    assert.equal(queue.push(first, 'p2p'), 'duplicate')
+  })
+
+  it('retains accepted events at capacity and accepts redelivery after space is freed', () => {
+    const queue = new EventQueue()
+    const event = parseEventLine(JSON.stringify({ message_id: 'om_base', chat_id: 'oc_room', sender_id: 'ou_person' }))!
+    for (let i = 0; i < 256; i++) assert.equal(queue.push({ ...event, messageId: `om_queued_${i}` }, 'p2p'), 'enqueued')
+    assert.equal(queue.push(event, 'p2p'), 'full')
+    assert.equal(queue.stats().dropped, 1)
+    const [first] = queue.pull(1, true)
+    assert.equal(first?.event.messageId, 'om_queued_0')
+    assert.equal(queue.ack([first!.id], false, first!.leaseId), 1)
+    assert.equal(queue.push(event, 'p2p'), 'enqueued')
+  })
+
   it('deduplicates events per (profile, message_id) without cross-profile collisions', () => {
     const queue = new EventQueue()
     const event = parseEventLine(
@@ -278,6 +325,118 @@ describe('Lark pure helpers & multi-account routing', () => {
   })
 })
 
+describe('a source-bound Lark reply', () => {
+  const route: LarkRoute = { id: 'r_dm', enabled: true, agentId: AGENT_1, scope: 'p2p', sourceReply: true }
+  const account = { profile: 'work', appId: 'cli_original', botOpenId: 'ou_bot_original' }
+  const event = parseEventLine(JSON.stringify({
+    message_id: 'om_original', chat_id: 'oc_original', chat_type: 'p2p', sender_id: 'ou_sender', content: 'First',
+  }))!
+  const target = sourceReply({ id: 'm1', event, account }, route)!.target
+  const input: SourceReplyInput = {
+    target, text: '  @literal\nsecond line  ', operationId: 'fd5023da-b49a-4148-8042-ff5154207243',
+    signal: new AbortController().signal, authorize() {},
+  }
+  const profileList = [{ name: 'personal', appId: 'cli_personal', active: true },
+    { name: account.profile, appId: account.appId, effective: true }]
+  const ok = (stdout: string) => ({ stdout, timedOut: false, signal: null, code: 0 })
+  const bot = { ok: true, data: { open_id: account.botOpenId } }
+
+  it('offers a conversation permission only for an identified person or an exact group mention', () => {
+    const message = { message_id: 'om_original', chat_id: 'oc_original', chat_type: 'p2p', sender_type: 'user', sender_id: 'ou_sender' }
+    const scope = (changes: Record<string, unknown> = {}, newer = true) =>
+      sourceReply({ id: 'item', event: parseEventLine(JSON.stringify({ ...message, ...changes }))!, account }, route, newer)?.conversation
+    assert.equal(scope()?.kind, 'private')
+    assert.deepEqual(scope({ message_id: 'om_another', content: 'Another question' }), scope())
+    assert.notDeepEqual(scope({ sender_id: 'ou_other' }), scope())
+    assert.notDeepEqual(scope({ chat_id: 'oc_other' }), scope())
+    assert.equal(scope({}, false), undefined)
+    for (const changes of [{ sender_id: '' }, { sender_id: account.botOpenId }, { sender_type: 'bot' }, { sender_type: 'unknown' },
+      { chat_type: 'unknown' }, { chat_type: 'group', mentions: [{ id: 'ou_other' }] }]) assert.equal(scope(changes), undefined)
+    const group = { chat_type: 'group', mentions: [{ id: account.botOpenId }] }
+    assert.equal(scope(group)?.kind, 'group-mention')
+    assert.deepEqual(scope({ ...group, sender_id: 'ou_other' }), scope(group))
+    assert.notDeepEqual(scope(group), scope())
+  })
+
+  it('dates direct eligibility by message creation and first arrival, never delivery timestamp or body', () => {
+    const receivedAt = '2026-01-02T00:00:00.000Z'
+    const source = (created: unknown, arrival: string | undefined = receivedAt) => sourceReply({
+      id: 'm', receivedAt: arrival,
+      event: parseEventLine(JSON.stringify({ message_id: 'om_original', chat_id: 'oc_original', sender_id: 'ou_person',
+        chat_type: 'p2p', sender_type: 'user', create_time: created, timestamp: '1767312000000', content: 'create_time: 1767312000000' }))!,
+      account,
+    }, route, true)!
+    assert.equal(source('1767225600000').receivedAt, '2026-01-01T00:00:00.000Z')
+    assert.equal(source('1767398400000').receivedAt, receivedAt)
+    assert.equal(source('1767225600000', '').receivedAt, undefined)
+    for (const value of [undefined, 'invalid', 1767225600000]) {
+      assert.equal(source(value).receivedAt, undefined)
+      assert.deepEqual(source(value).conversation, source('1767225600000').conversation)
+    }
+  })
+
+  it('keeps source previews and topic titles well formed when a limit lands inside an emoji', () => {
+    const content = 'a'.repeat(299) + '😀'
+    const preview = sourceReply({ id: 'm', event: { ...event, content }, account }, route)!
+    assert.equal(preview.message, 'a'.repeat(299))
+    assert.equal(buildThreadTitle({ chatType: 'p2p', content: 'a'.repeat(39) + '😀' }), '飞书 / Lark 私聊 · ' + 'a'.repeat(39))
+    assert.equal(sourceReply({ id: 'm', event: { ...event, content: 'a'.repeat(298) + '😀' }, account }, route)!.message,
+      'a'.repeat(298) + '😀')
+  })
+
+  it('withholds delivery when the account, route, or owner approval is stale', async () => {
+    assert.equal(sourceReply({ id: 'm2', event }, route), undefined)
+    for (const change of ['effective', 'alias', 'bot', 'route', 'grant']) {
+      let allowed = true
+      let posts = 0
+      const result = await sendSourceReply({
+        ...input, authorize() { if (change === 'grant') throw Error('approval revoked') },
+      }, () => allowed ? route : { ...route, agentId: AGENT_2 }, async args => {
+        if (args[0] === 'profile') {
+          const rows = change === 'effective'
+            ? [{ name: 'new', appId: 'cli_replaced', effective: true }]
+            : change === 'alias' ? [...profileList, { name: account.appId, appId: 'cli_other' }] : profileList
+          return ok(JSON.stringify(rows))
+        }
+        if (args.includes('GET')) {
+          if (change === 'route') allowed = false
+          return ok(JSON.stringify(change === 'bot' ? { ok: true, data: { open_id: 'ou_changed' } } : bot))
+        }
+        posts++
+        return ok('{}')
+      })
+      assert.deepEqual(result, { status: 'unavailable' }, change)
+      assert.equal(posts, 0, change)
+    }
+  })
+
+  it('requires a reply receipt for the original chat and never reposts to obtain a receipt', async () => {
+    for (const outcome of ['success', 'empty', 'lost', 'malformed', 'other-chat', 'incoming-id']) {
+      let posts = 0
+      let approved = false
+      const result = await sendSourceReply({ ...input, authorize() { approved = true } }, () => route, async (args, options) => {
+        if (args[0] === 'profile') return ok(JSON.stringify(profileList))
+        if (args.includes('GET')) return ok(JSON.stringify(bot))
+        posts++
+        assert.equal(approved, true)
+        assert.ok(!args.includes(input.text))
+        assert.equal(args[1], account.appId)
+        const data = JSON.parse(options.input!)
+        assert.equal(data.uuid, input.operationId)
+        assert.equal(JSON.parse(data.content).text, input.text)
+        if (outcome === 'lost') throw Error('no response')
+        if (outcome === 'empty' || outcome === 'malformed') return ok(outcome === 'empty' ? '' : '{')
+        return ok(JSON.stringify({ ok: true, data: {
+          message_id: outcome === 'incoming-id' ? event.messageId : 'om_outgoing',
+          chat_id: outcome === 'other-chat' ? 'oc_different' : event.chatId,
+        } }))
+      })
+      assert.deepEqual(result, outcome === 'success' ? { status: 'sent', receipt: 'om_outgoing' } : { status: 'unknown' }, outcome)
+      assert.equal(posts, 1)
+    }
+  })
+})
+
 describe('Lark multi-account bridge service & host integration', () => {
   it('validates bridge args and constant-time bearer auth', () => {
     const parsed = parseBridgeArgs(['--port', '0', '--token-file', '/tmp/tok', '--enabled', 'true', '--scope', 'mentions', '--managed'])
@@ -302,6 +461,8 @@ for (let i = 0; i < rawArgs.length; i++) {
   if (rawArgs[i] === '--profile' && rawArgs[i + 1]) profile = rawArgs[++i];
   else args.push(rawArgs[i]);
 }
+const selector = profile;
+if (profile === 'cli_hidden_b') profile = 'bot-b';
 if (args[0] === '--version') { console.log('lark-cli version 1.0.100'); process.exit(0); }
 if (args[0] === 'profile' && args[1] === 'list') {
   console.log(JSON.stringify([
@@ -345,9 +506,15 @@ if (args[0] === 'event' && args[1] === 'consume') {
   if (profile === 'bot-b') {
     // Colleague @someone-else should be ignored; @bot-b should pass with placeholder stripped!
     console.log(JSON.stringify({ type: 'im.message.receive_v1', message_id: 'om_other_at1', chat_id: 'oc_ci_group', chat_type: 'group', sender_id: 'ou_alice02', sender_type: 'user', message_type: 'text', content: '@_user_1 帮我 review', mentions: [{ id: 'ou_colleague_99', key: '@_user_1', name: 'Bob' }] }));
-    console.log(JSON.stringify({ type: 'im.message.receive_v1', message_id: 'om_ci_01', chat_id: 'oc_ci_group', chat_type: 'group', sender_id: 'ou_alice02', sender_type: 'user', message_type: 'text', content: '@_user_1 主干单测红了', mentions: [{ id: 'ou_bot_b_self', key: '@_user_1', name: 'CI Bot' }] }));
+    console.log(JSON.stringify({ type: 'im.message.receive_v1', message_id: 'om_ci_01', create_time: '1767225600000', chat_id: 'oc_ci_group', chat_type: 'group', sender_id: 'ou_alice02', sender_type: 'user', message_type: 'text', content: '@_user_1 主干单测红了', mentions: [{ id: 'ou_bot_b_self', key: '@_user_1', name: 'CI Bot' }] }));
   }
   setTimeout(() => {}, 60000);
+}
+if (args[0] === 'api' && args[1] === 'POST') {
+  const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+  fs.writeFileSync(__filename + '.post', JSON.stringify({ selector, args, data }));
+  console.log(JSON.stringify({ ok: true, data: { chat_id: 'oc_ci_group', message_id: 'om_delivered_ci' } }));
+  process.exit(0);
 }
 if (args[0] === 'im' && args[1] === '+messages-reply') {
   const idempIdx = args.indexOf('--idempotency-key');
@@ -376,8 +543,17 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
       { token, command: fakeCli, home: scratch },
     )
 
-    const triggers: Array<{ requestId: string; agentId: string; threadKey?: string; title?: string; prompt: string }> = []
+    const triggers: Array<Parameters<RuntimeAgentBridge['trigger']>[0]> = []
+    let handler: ((input: SourceReplyInput) => Promise<SourceReplyResult>) | undefined
+    const attempted = new Set<string>()
+    const retries: string[] = []
     const agentsBridge: RuntimeAgentBridge = {
+      conversationReplies: true,
+      conversationReplyTiming: true,
+      registerReplyHandler(value, options) {
+        handler = value
+        assert.deepEqual(options.outboundTools, ['lark_reply_message', 'lark_send_message'])
+      },
       async list() {
         return [
           { id: AGENT_1, name: '研发统筹', description: '统筹研发', harnessId: 'standard', available: true, canTrigger: true },
@@ -385,6 +561,14 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
         ]
       },
       async trigger(input) {
+        if (input.requestId.startsWith('lark:') && !attempted.has(input.requestId)) {
+          attempted.add(input.requestId)
+          const rateLimited = input.agentId === AGENT_1
+          throw Object.assign(new Error(rateLimited ? '已达到本分钟接收上限' : '服务正在启动'), {
+            status: rateLimited ? 429 : 503, code: rateLimited ? 'plugin-trigger-rate-limit' : 'starting',
+          })
+        }
+        retries.push(input.requestId)
         triggers.push(input)
         return { sessionId: `ses_${input.agentId.slice(-4)}`, created: true, replayed: false }
       },
@@ -398,7 +582,7 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
 
     const routes: LarkRoute[] = [
       { id: 'r_chief', name: '研发私聊', enabled: true, profile: 'bot-a', agentId: AGENT_1, scope: 'p2p' },
-      { id: 'r_ci', name: 'CI 告警群', enabled: true, profile: 'bot-b', agentId: AGENT_2, scope: 'mentions', allowedChatIds: 'oc_ci_group' },
+      { id: 'r_ci', sourceReply: true, name: 'CI 告警群', enabled: true, profile: 'bot-b', agentId: AGENT_2, scope: 'mentions', allowedChatIds: 'oc_ci_group' },
       { id: 'r_offline', name: '未登录账号', enabled: true, profile: 'bot-c', agentId: AGENT_1, scope: 'p2p' },
     ]
     const ctx = createTestContext({
@@ -416,11 +600,12 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
 
       await plugin.activate(ctx)
 
-      const deadline = Date.now() + 6000
+      const deadline = Date.now() + 10_000
       while (triggers.length < 2 && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 100))
       }
       assert.equal(triggers.length, 2)
+      assert.deepEqual(new Set(retries), attempted)
 
       const chiefTrigger = triggers.find(t => t.agentId === AGENT_1)
       const ciTrigger = triggers.find(t => t.agentId === AGENT_2)
@@ -436,9 +621,29 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
       assert.equal(ciTrigger.threadKey, 'lark:bot-b:oc_ci_group')
       assert.match(ciTrigger.prompt, /profile: bot-b/u)
       assert.match(ciTrigger.prompt, /主干单测红了/u)
+      assert.match(ciTrigger.prompt, /```latch-reply/u)
+      assert.doesNotMatch(ciTrigger.prompt, /lark_reply_message/u)
+      assert.equal(chiefTrigger.reply, undefined)
+      assert.match(chiefTrigger.prompt, /lark_reply_message/u)
+      assert.ok(ciTrigger.reply)
+      assert.equal(ciTrigger.reply.receivedAt, '2026-01-01T00:00:00.000Z')
+      assert.equal(ciTrigger.reply.account, 'bot-b（机器人）')
+      assert.match(ciTrigger.reply.destination, /oc_ci_group/u)
+      assert.ok(handler)
+      const approvedText = '  @example 第一行\n第二行末尾留空格  '
+      const operationId = 'bc81f0a7-19be-47de-94aa-b3c8d8449e55'
+      const reply = await handler({ target: ciTrigger.reply.target, text: approvedText, operationId,
+        signal: new AbortController().signal, authorize() {} })
+      assert.deepEqual(reply, { status: 'sent', receipt: 'om_delivered_ci' })
+      const post = JSON.parse(await readFile(fakeCli + '.post', 'utf8'))
+      assert.equal(post.selector, 'cli_hidden_b')
+      assert.deepEqual(post.args, ['api', 'POST', '/open-apis/im/v1/messages/om_ci_01/reply', '--as', 'bot', '--data', '-', '--format', 'json'])
+      assert.equal(post.data.uuid, operationId)
+      assert.equal(JSON.parse(post.data.content).text, approvedText)
       assert.equal(ciTrigger.prompt.includes('@_user_1'), false)
 
       const status = (await ctx.call('status')) as LarkStatusView
+      assert.equal(status.sourceReplySupport, true)
       assert.equal(status.cli.installed, true)
       assert.equal(status.cli.version, '1.0.100')
       assert.equal(status.cli.eventReady, true)
@@ -498,6 +703,25 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
       await ctx.dispose()
       await bridge.close()
       await rm(scratch, { recursive: true, force: true })
+    }
+  })
+
+  it('requires an upgraded Host for a saved approved-reply route', async () => {
+    const ctx = createTestContext({ settings: {
+      inboundEnabled: true,
+      routesJson: serializeRoutes([{ id: 'r_one', sourceReply: true, enabled: true, agentId: AGENT_1, scope: 'p2p' }]),
+    } })
+    let triggerCount = 0
+    Object.assign(ctx, { agents: {
+      list: async () => [],
+      trigger: async () => { triggerCount++; return { sessionId: 'test', created: true, replayed: false } },
+    } })
+    try {
+      await plugin.activate(ctx)
+      await assert.rejects(() => ctx.call('testTrigger', { routeId: 'r_one' }), /更新 Latch/u)
+      assert.equal(triggerCount, 0)
+    } finally {
+      await ctx.dispose()
     }
   })
 

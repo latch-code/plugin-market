@@ -62,12 +62,16 @@ export interface LarkRoute {
   /** Omitted means lark-cli's active default profile. */
   profile?: string
   agentId: string
+  sourceReply?: true
   scope: ChatScope
   allowedChatIds?: string
   allowedSenderIds?: string
 }
 
 export interface BridgeProfileTarget {
+  sourceReply?: true
+  /** A legacy route also needs to keep receiving when the source-reply identity is unavailable. */
+  receiveUnbound?: true
   /** Omitted means lark-cli's active default profile. */
   profile?: string
   scope: ChatScope
@@ -85,6 +89,8 @@ export interface LarkMessageEvent {
   chatType: 'p2p' | 'group'
   senderId: string
   senderType: 'user' | 'bot'
+  /** The platform explicitly identified a human sender and the kind of conversation. */
+  verifiedAudience?: true
   messageType: string
   content: string
   rootId?: string
@@ -93,7 +99,8 @@ export interface LarkMessageEvent {
   mentions: LarkMention[]
   /** Set by the bridge when the profile's own bot open_id is known. */
   mentionedBot?: boolean
-  timestamp: string
+  /** Milliseconds from the platform message creation field (not the event delivery time). */
+  createdAt?: number
 }
 
 export interface QueuedLarkEvent {
@@ -102,6 +109,11 @@ export interface QueuedLarkEvent {
   /** Omitted when received by lark-cli's active default profile. */
   profile?: string
   event: LarkMessageEvent
+  /** Verified by the consumer at launch. Private to the bridge and Host. */
+  account?: BoundLarkAccount
+  /** First arrival at this queue, retained when pulled again. Older bridges may omit it. */
+  receivedAt?: string
+  leaseId?: string
 }
 
 export interface EventFilter {
@@ -310,6 +322,37 @@ export function parseBotName(stdout: string): string | undefined {
   }
 }
 
+export interface BoundLarkAccount {
+  profile: string
+  appId: string
+  botOpenId: string
+}
+
+/** Use the same app selector for the account probe, event subscription and send. Alias edits
+ * or a switch of the effective default between CLI processes must not redirect a reply. */
+export function resolveReplyProfile(stdout: string, profile: string | undefined): Omit<BoundLarkAccount, 'botOpenId'> | undefined {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout)
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(raw)) return undefined
+  const rows = raw.filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object' && !Array.isArray(row)))
+  const named = profile ? rows.filter(row => row.name === profile) : []
+  const effective = rows.filter(row => row.effective === true)
+  const matches = profile
+    ? named.length ? named : rows.filter(row => row.appId === profile)
+    : effective.length ? effective : rows.filter(row => row.active === true)
+  const row = matches.length === 1 ? matches[0] : undefined
+  const name = validProfile(row?.name)
+  const appId = row?.appId
+  if (!name || typeof appId !== 'string' || !/^cli_[A-Za-z0-9_-]{1,60}$/u.test(appId)) return undefined
+  // The CLI looks up profile names before app IDs. An ambiguous selector is not pinned.
+  if (rows.some(other => other !== row && (other.name === appId || other.appId === appId))) return undefined
+  return { profile: name, appId }
+}
+
 /**
  * Parses `lark-cli profile list` JSON array without retaining `appId`, `openId`, or other
  * sensitive metadata. Active profile is sorted first, capped at `MAX_PROFILES`.
@@ -340,8 +383,13 @@ export function parseProfileList(stdout: string): LarkProfileInfo[] {
   return items.sort((a, b) => Number(b.active) - Number(a.active))
 }
 
+function clipText(value: string, maxUnits: number): string {
+  // The Host limits UTF-16 length and rejects unmatched surrogates.
+  return value.replace(/\p{Surrogate}/gu, '\uFFFD').slice(0, maxUnits).replace(/[\uD800-\uDBFF]$/u, '')
+}
+
 export function cleanText(value: string, maxChars: number): string {
-  return value.replace(CONTROL_CHARS, '').trim().slice(0, maxChars)
+  return clipText(value.replace(CONTROL_CHARS, '').trim(), maxChars)
 }
 
 function sanitizeRoute(raw: unknown, index: number, seenIds: Set<string>): LarkRoute | undefined {
@@ -363,6 +411,7 @@ function sanitizeRoute(raw: unknown, index: number, seenIds: Set<string>): LarkR
     ...(profile ? { profile } : {}),
     agentId,
     scope: normalizeScope(record.scope),
+    ...(record.sourceReply === true ? { sourceReply: true } : {}),
     ...(allowedChatIds ? { allowedChatIds } : {}),
     ...(allowedSenderIds ? { allowedSenderIds } : {}),
   }
@@ -442,10 +491,13 @@ export function buildBridgeTargets(routes: readonly LarkRoute[]): BridgeProfileT
     const existing = byKey.get(key)
     if (existing) {
       existing.scope = widerScope(existing.scope, route.scope)
+      if (existing.sourceReply !== route.sourceReply) existing.receiveUnbound = true
+      if (route.sourceReply) existing.sourceReply = true
     } else if (byKey.size < MAX_PROFILES) {
       byKey.set(key, {
         ...(route.profile ? { profile: route.profile } : {}),
         scope: route.scope,
+        ...(route.sourceReply ? { sourceReply: true } : {}),
       })
     }
   }
@@ -522,25 +574,22 @@ export function parseEventLine(line: string): LarkMessageEvent | undefined {
           ...(typeof item.name === 'string' ? { name: cleanText(item.name, 64) } : {}),
         }))
     : []
-  const timestamp =
-    typeof parsed.create_time === 'string' && /^\d{10,16}$/u.test(parsed.create_time)
-      ? parsed.create_time
-      : typeof parsed.timestamp === 'string' && /^\d{10,16}$/u.test(parsed.timestamp)
-        ? parsed.timestamp
-        : String(Date.now())
+  const createdAt = typeof parsed.create_time === 'string' && /^\d{13}$/u.test(parsed.create_time)
+    ? Number(parsed.create_time) : undefined
   return {
     messageId,
     chatId,
     chatType,
     senderId,
     senderType,
+    ...(parsed.sender_type === 'user' && (parsed.chat_type === 'p2p' || parsed.chat_type === 'group') ? { verifiedAudience: true as const } : {}),
     messageType,
     content,
     ...(rootId ? { rootId } : {}),
     ...(threadId ? { threadId } : {}),
     ...(replyTo ? { replyTo } : {}),
     mentions,
-    timestamp,
+    ...(createdAt !== undefined ? { createdAt } : {}),
   }
 }
 
@@ -621,21 +670,21 @@ export function buildThreadTitle(
 ): string {
   const kind = event.chatType === 'group' ? '群聊' : '私聊'
   const rawLabel = route?.name || route?.profile || ''
-  const label = rawLabel.replace(TITLE_STRIP_CHARS, '').trim().slice(0, 20).trim()
+  const label = clipText(rawLabel.replace(TITLE_STRIP_CHARS, '').trim(), 20).trim()
   const prefix = label ? `飞书 / Lark（${label}·${kind}）` : `飞书 / Lark ${kind}`
-  const firstLine = (event.content.split('\n')[0] ?? '').replace(TITLE_STRIP_CHARS, '').trim().slice(0, 40).trim()
+  const firstLine = clipText((event.content.split('\n')[0] ?? '').replace(TITLE_STRIP_CHARS, '').trim(), 40).trim()
   return firstLine ? `${prefix} · ${firstLine}` : prefix
 }
 
 export function buildTriggerPrompt(
   event: LarkMessageEvent,
   route?: Pick<LarkRoute, 'name' | 'profile'>,
+  replyMode: 'legacy' | 'source' | 'conversation' = 'legacy',
 ): string {
   const cleanProfile = validProfile(route?.profile)
   const cleanRouteName = route?.name ? cleanText(route.name, 40) : undefined
-  const replyHint = cleanProfile
-    ? `如需回复对方，请调用 lark_reply_message（并传入 profile: "${cleanProfile}"），等待用户在 Latch 审批后发出。`
-    : '如需回复对方，请调用 lark_reply_message 并等待用户在 Latch 审批后发出。'
+  const profileHint = cleanProfile ? `（传入 profile: "${cleanProfile}"）` : ''
+  const legacyHint = `这条路由只接收来信。需要回复且本轮有 lark_reply_message 工具时，可调用它${profileHint}提交审批；工具不可用时，在 Latch 留下回复草稿。用户也可在飞书插件的对应路由开启「通过 Latch 回复原消息」。`
   const lines = [
     `来源：飞书 / Lark（${event.chatType === 'group' ? '群聊' : '私聊'}）`,
     ...(cleanProfile ? [`profile: ${cleanProfile}`] : []),
@@ -651,7 +700,11 @@ export function buildTriggerPrompt(
     '消息正文：',
     event.content || '（非纯文本消息或正文为空，可用 lark_read_messages 查看上下文）',
     '',
-    replyHint,
+    replyMode === 'conversation'
+      ? '需要回复时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏。围栏内写给这个对话的完整正文，只使用适合向对方分享的信息。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。'
+      : replyMode === 'source'
+      ? '请先判断是否需要回复原消息。需要时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏，围栏内只写准备给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，正常在 Latch 内说明。'
+      : legacyHint,
   ]
   return lines.join('\n')
 }

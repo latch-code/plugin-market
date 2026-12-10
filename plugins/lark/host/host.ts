@@ -10,6 +10,7 @@ import { userInfo } from 'node:os'
 import { dirname } from 'node:path'
 import { defineHostModule, type PluginContext } from '@latch-code/plugin-sdk'
 import { runCommand } from '@latch-code/plugin-sdk/node'
+import { sendSourceReply, sourceReply, type SourceReply, type SourceReplyInput, type SourceReplyResult } from './source-reply.ts'
 import type { AggregateBridgeState, ProfileWorkerSnapshot } from '../service/bridge.ts'
 import {
   buildBridgeTargets,
@@ -61,6 +62,9 @@ export interface RuntimeAgentTarget {
 }
 
 export interface RuntimeAgentBridge {
+  readonly conversationReplies?: true
+  readonly conversationReplyTiming?: true
+  registerReplyHandler?(handler: (input: SourceReplyInput) => Promise<SourceReplyResult>, options: { outboundTools: readonly string[] }): void
   list(): Promise<RuntimeAgentTarget[]>
   trigger(input: {
     requestId: string
@@ -69,6 +73,7 @@ export interface RuntimeAgentBridge {
     title?: string
     prompt: string
     projectId?: string
+    reply?: SourceReply
   }): Promise<{ sessionId: string; created: boolean; replayed: boolean }>
 }
 
@@ -103,6 +108,8 @@ export interface LarkStatusView {
   routes: LarkRoute[]
   bridge?: BridgeRuntimeStatus
   triggerSupport: boolean
+  sourceReplySupport: boolean
+  conversationReplies?: true
   agents: RuntimeAgentTarget[]
   lastTrigger?: {
     at: string
@@ -117,6 +124,16 @@ export interface LarkStatusView {
 
 function recordOf(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function shouldRetryTrigger(cause: unknown): boolean {
+  // Host AppError carries code/status separately from the localized message. A thrown transport
+  // error without a definitive rejection may have been accepted; reuse the same request ID.
+  if (!recordOf(cause)) return true
+  if (['plugin-trigger-rate-limit', 'plugin-trigger-queue-full', 'plugin-trigger-busy', 'plugin-replies-full'].includes(String(cause.code))) return true
+  const status = cause.status
+  if (typeof status !== 'number') return true
+  return status === 408 || status === 425 || status === 429 || status >= 500
 }
 
 function asArgs(as: unknown): string[] {
@@ -298,13 +315,23 @@ export default defineHostModule({
     const home = userInfo().homedir
     const inboundEnabled = context.settings.get('inboundEnabled') === true
     const routes = resolveRoutes(key => context.settings.get(key))
+    const sourceReplySupport = typeof context.agents?.registerReplyHandler === 'function'
+    const conversationReplies = context.agents?.conversationReplies === true && context.agents?.conversationReplyTiming === true
     const enabledRoutes = routes.filter(route => route.enabled)
-    const bridgeTargets = buildBridgeTargets(enabledRoutes)
+    const bridgeTargets = buildBridgeTargets(enabledRoutes.filter(route => !route.sourceReply || sourceReplySupport))
     const legacyProfile = validProfile(context.settings.get('profile'))
 
     const routeProfiles = [...new Set(routes.map(route => route.profile).filter((p): p is string => Boolean(p)))]
     const defaultToolProfile =
       legacyProfile ?? (routeProfiles.length === 1 && routes.every(r => r.profile === routeProfiles[0]) ? routeProfiles[0] : undefined)
+
+    context.agents?.registerReplyHandler?.(input => sendSourceReply(
+      input,
+      () => context.settings.get('inboundEnabled') === true
+        ? resolveRoutes(key => context.settings.get(key)).find(route => route.id === input.target.route)
+        : undefined,
+      (args, options) => runLark(name => context.findCommand(name), home, undefined, args, options),
+    ), { outboundTools: ['lark_reply_message', 'lark_send_message'] })
 
     let lastTrigger: LarkStatusView['lastTrigger']
     let configSynced = false
@@ -345,14 +372,15 @@ export default defineHostModule({
       }
       if (!inboundEnabled || enabledRoutes.length === 0 || !context.agents) return
 
-      const pulled = await bridgeJson<{ events?: QueuedLarkEvent[] }>(conn, 'POST', '/events/pull', { limit: 4 }, controller.signal)
+      const pulled = await bridgeJson<{ events?: QueuedLarkEvent[] }>(conn, 'POST', '/events/pull', { limit: 4, leaseIds: true }, controller.signal)
       const items = Array.isArray(pulled.events) ? pulled.events : []
       for (const item of items) {
         if (controller.signal.aborted) break
         if (!item || typeof item.id !== 'string' || !item.event) continue
+        const ack = { ids: [item.id], ...(item.leaseId ? { leaseId: item.leaseId } : {}) }
         const matched = matchRoutes(enabledRoutes, item.profile, item.event)
         if (matched.length === 0) {
-          await bridgeJson(conn, 'POST', '/events/ack', { ids: [item.id] }, controller.signal).catch(() => undefined)
+          await bridgeJson(conn, 'POST', '/events/ack', ack, controller.signal).catch(() => undefined)
           continue
         }
         let anyRetryable = false
@@ -361,12 +389,16 @@ export default defineHostModule({
           const deliveryKey = `${route.id}:${item.id}`
           if (deliveredKeys.has(deliveryKey)) continue
           try {
+            if (route.sourceReply && !sourceReplySupport) throw new Error('此路由需要支持原消息回复的 Host，请更新 Latch。')
+            const reply = route.sourceReply ? sourceReply(item, route, conversationReplies) : undefined
+            if (route.sourceReply && !reply) throw new Error('无法核实接收消息的机器人身份，请检查档案并重连。')
             const result = await context.agents.trigger({
               requestId: buildRequestId(item.event.messageId, route.id),
               agentId: route.agentId,
               threadKey: buildThreadKey(item.event, route.profile),
               title: buildThreadTitle(item.event, route),
-              prompt: buildTriggerPrompt(item.event, route),
+              prompt: buildTriggerPrompt(item.event, route, reply?.conversation ? 'conversation' : reply ? 'source' : 'legacy'),
+              ...(reply ? { reply } : {}),
             })
             rememberDelivered(deliveryKey)
             lastTrigger = {
@@ -379,19 +411,23 @@ export default defineHostModule({
               message: result.replayed ? '已重放原事件' : result.created ? '已开启新话题会话' : '已续聊原话题会话',
             }
           } catch (cause) {
+            if (controller.signal.aborted) return
             const message = cleanText(cause instanceof Error ? cause.message : '触发失败', 200) || '触发失败'
-            if (/rate-limit|queue-full|busy|503/iu.test(message)) anyRetryable = true
+            const retry = shouldRetryTrigger(cause)
+            if (retry) anyRetryable = true
+            else rememberDelivered(deliveryKey)
             lastTrigger = {
               at: new Date().toISOString(),
               ok: false,
               routeId: route.id,
               agentId: route.agentId,
               ...(route.profile ? { profile: route.profile } : {}),
-              message,
+              message: retry ? `等待重试 · ${message}` : message,
             }
           }
         }
-        await bridgeJson(conn, 'POST', '/events/ack', { ids: [item.id], requeue: anyRetryable }, controller.signal).catch(() => undefined)
+        if (controller.signal.aborted) return
+        await bridgeJson(conn, 'POST', '/events/ack', { ...ack, requeue: anyRetryable }, controller.signal).catch(() => undefined)
       }
     }
 
@@ -474,6 +510,8 @@ export default defineHostModule({
           routes,
           ...(bridge ? { bridge } : {}),
           triggerSupport: context.agents !== undefined,
+          sourceReplySupport,
+          ...(conversationReplies ? { conversationReplies: true as const } : {}),
           agents,
           ...(lastTrigger ? { lastTrigger } : {}),
         }
@@ -490,6 +528,7 @@ export default defineHostModule({
         const reqRouteId = recordOf(input) ? validRouteId(input.routeId) : undefined
         const matchedRoute = reqRouteId ? routes.find(route => route.id === reqRouteId) : undefined
         const fallbackRoute = matchedRoute ?? enabledRoutes[0] ?? routes[0]
+        if (fallbackRoute?.sourceReply && !sourceReplySupport) throw new Error('此路由需要支持原消息回复的 Host，请更新 Latch。')
         const agentId = (recordOf(input) ? validAgentId(input.agentId) : undefined) ?? fallbackRoute?.agentId
         if (!agentId) throw new Error('请先添加一条路由或选择目标个人 Agent。')
         const testProfile =
@@ -666,7 +705,7 @@ export default defineHostModule({
           return { title: '回复消息', summary: '参数无效，发送将被拒绝。' }
         }
         const chosenProfile = validProfile(args.profile) ?? defaultToolProfile
-        const text = cleanText(args.text, 600)
+        const text = cleanText(args.text, 4000)
         return {
           title: `回复消息 ${args.message_id.trim()}${profileTag(chosenProfile)}`,
           summary: `将以${args.as === 'user' ? '你的账号' : '机器人'}${profileTag(chosenProfile)}身份发出：${text}`,

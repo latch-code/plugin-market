@@ -1,6 +1,6 @@
 // service/bridge.ts
 import { execFile, spawn } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash as createHash2, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { userInfo } from "node:os";
@@ -8,6 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 
 // service/lark.ts
+import { createHash } from "node:crypto";
 var PROGRAM = "lark-cli";
 var MAX_PROFILES = 8;
 var SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -19,6 +20,7 @@ var OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{4,128}$/u;
 var MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{4,128}$/u;
 var THREAD_ID_RE = /^omt_[A-Za-z0-9_-]{4,128}$/u;
 var CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}]/gu;
+var MAX_TRIGGER_KEY = 128;
 function cliEnvironment(base, home, extraPath = []) {
   const env = {};
   for (const [name, value] of Object.entries(base)) {
@@ -116,8 +118,30 @@ function parseBotOpenId(stdout) {
     return void 0;
   }
 }
+function resolveReplyProfile(stdout, profile) {
+  let raw;
+  try {
+    raw = JSON.parse(stdout);
+  } catch {
+    return void 0;
+  }
+  if (!Array.isArray(raw)) return void 0;
+  const rows = raw.filter((row2) => Boolean(row2 && typeof row2 === "object" && !Array.isArray(row2)));
+  const named = profile ? rows.filter((row2) => row2.name === profile) : [];
+  const effective = rows.filter((row2) => row2.effective === true);
+  const matches = profile ? named.length ? named : rows.filter((row2) => row2.appId === profile) : effective.length ? effective : rows.filter((row2) => row2.active === true);
+  const row = matches.length === 1 ? matches[0] : void 0;
+  const name = validProfile(row?.name);
+  const appId = row?.appId;
+  if (!name || typeof appId !== "string" || !/^cli_[A-Za-z0-9_-]{1,60}$/u.test(appId)) return void 0;
+  if (rows.some((other) => other !== row && (other.name === appId || other.appId === appId))) return void 0;
+  return { profile: name, appId };
+}
+function clipText(value, maxUnits) {
+  return value.replace(new RegExp("\\p{Surrogate}", "gu"), "�").slice(0, maxUnits).replace(/[\uD800-\uDBFF]$/u, "");
+}
 function cleanText(value, maxChars) {
-  return value.replace(CONTROL_CHARS, "").trim().slice(0, maxChars);
+  return clipText(value.replace(CONTROL_CHARS, "").trim(), maxChars);
 }
 function parseEventLine(line) {
   const trimmed = line.trim();
@@ -147,20 +171,21 @@ function parseEventLine(line) {
     ...typeof item.key === "string" && /^@[A-Za-z0-9_-]{1,32}$/u.test(item.key.trim()) ? { key: item.key.trim() } : {},
     ...typeof item.name === "string" ? { name: cleanText(item.name, 64) } : {}
   })) : [];
-  const timestamp = typeof parsed.create_time === "string" && /^\d{10,16}$/u.test(parsed.create_time) ? parsed.create_time : typeof parsed.timestamp === "string" && /^\d{10,16}$/u.test(parsed.timestamp) ? parsed.timestamp : String(Date.now());
+  const createdAt = typeof parsed.create_time === "string" && /^\d{13}$/u.test(parsed.create_time) ? Number(parsed.create_time) : void 0;
   return {
     messageId,
     chatId,
     chatType,
     senderId,
     senderType,
+    ...parsed.sender_type === "user" && (parsed.chat_type === "p2p" || parsed.chat_type === "group") ? { verifiedAudience: true } : {},
     messageType,
     content,
     ...rootId ? { rootId } : {},
     ...threadId ? { threadId } : {},
     ...replyTo ? { replyTo } : {},
     mentions,
-    timestamp
+    ...createdAt !== void 0 ? { createdAt } : {}
   };
 }
 function normalizeForBot(event, botOpenId) {
@@ -195,8 +220,19 @@ function shouldForwardEvent(event, filter) {
   }
   return true;
 }
+function boundedKey(prefix, raw) {
+  const direct = `${prefix}:${raw}`;
+  if (direct.length <= MAX_TRIGGER_KEY) return direct;
+  const hash = createHash("sha256").update(direct).digest("hex").slice(0, 48);
+  return `${prefix}:h:${hash}`;
+}
 function buildQueuedEventId(profile, messageId) {
   return `${profileKey(profile)}:${messageId}`;
+}
+function buildThreadKey(event, profile) {
+  const base = event.threadId ? `${event.chatId}:${event.threadId}` : event.chatId;
+  const cleanProfile = validProfile(profile);
+  return boundedKey("lark", cleanProfile ? `${cleanProfile}:${base}` : base);
 }
 
 // service/bridge.ts
@@ -246,7 +282,7 @@ function readToken(file) {
   if (!token) throw new Error("令牌文件是空的");
   return token;
 }
-var digest = (text) => createHash("sha256").update(text).digest();
+var digest = (text) => createHash2("sha256").update(text).digest();
 function authorized(headers, token) {
   const expected = digest(token);
   const bearer = typeof headers.authorization === "string" && headers.authorization.startsWith("Bearer ") ? headers.authorization.slice(7) : "";
@@ -312,61 +348,71 @@ function createLineDecoder(limitBytes, onLine, onOverflow) {
   };
 }
 var EventQueue = class {
-  seen = /* @__PURE__ */ new Set();
-  seenOrder = [];
-  pending = [];
-  leased = /* @__PURE__ */ new Map();
+  // Pending and leased entries stay in arrival order and remain deduplicated until acknowledged.
+  entries = /* @__PURE__ */ new Map();
+  settled = /* @__PURE__ */ new Set();
+  now;
   received = 0;
   filtered = 0;
   dropped = 0;
   acked = 0;
   lastEventAt;
-  push(event, scope, profile, botOpenId) {
+  constructor(now = Date.now) {
+    this.now = now;
+  }
+  remember(id) {
+    this.settled.add(id);
+    if (this.settled.size > MAX_SEEN) this.settled.delete(this.settled.values().next().value);
+  }
+  push(event, scope, profile, botOpenId, account) {
     const id = buildQueuedEventId(profile, event.messageId);
-    if (this.seen.has(id)) return "duplicate";
-    this.seen.add(id);
-    this.seenOrder.push(id);
-    if (this.seenOrder.length > MAX_SEEN) {
-      const oldest = this.seenOrder.shift();
-      if (oldest) this.seen.delete(oldest);
-    }
+    if (this.entries.has(id) || this.settled.has(id)) return "duplicate";
     this.received++;
     const normalized = normalizeForBot(event, botOpenId);
     if (!shouldForwardEvent(normalized, { scope, ...botOpenId ? { botOpenId } : {} })) {
       this.filtered++;
+      this.remember(id);
       return "filtered";
     }
-    if (this.pending.length >= MAX_QUEUE) {
-      this.pending.shift();
+    if (this.entries.size >= MAX_QUEUE) {
       this.dropped++;
+      return "full";
     }
     const cleanProfile = validProfile(profile);
-    this.pending.push({ id, ...cleanProfile ? { profile: cleanProfile } : {}, event: normalized });
-    this.lastEventAt = (/* @__PURE__ */ new Date()).toISOString();
+    const receivedAt = new Date(this.now()).toISOString();
+    const item = { id, receivedAt, ...cleanProfile ? { profile: cleanProfile } : {}, event: normalized, ...account ? { account } : {} };
+    this.entries.set(id, { item, thread: buildThreadKey(normalized, cleanProfile), retryAt: 0, retries: 0 });
+    this.lastEventAt = receivedAt;
     return "enqueued";
   }
-  pull(limit) {
+  pull(limit, leaseIds = false) {
+    const now = this.now();
     const count = Math.max(1, Math.min(limit, 16));
-    const batch = this.pending.splice(0, count);
-    for (const item of batch) this.leased.set(item.id, item);
+    const batch = [];
+    const threads = /* @__PURE__ */ new Set();
+    for (const entry of this.entries.values()) {
+      if (threads.has(entry.thread)) continue;
+      threads.add(entry.thread);
+      if (entry.retryAt > now || entry.lease && entry.lease.until > now) continue;
+      const leaseId = leaseIds ? randomUUID() : void 0;
+      entry.lease = { until: now + 6e4, ...leaseId ? { id: leaseId } : {} };
+      batch.push({ ...entry.item, ...leaseId ? { leaseId } : {} });
+      if (batch.length >= count) break;
+    }
     return batch;
   }
-  ack(ids, requeue = false) {
+  ack(ids, requeue = false, leaseId) {
+    const now = this.now();
     let count = 0;
     for (const rawId of ids) {
-      let key = rawId;
-      let item = this.leased.get(key);
-      if (!item) {
-        const fallbackKey = `:${rawId}`;
-        item = this.leased.get(fallbackKey);
-        if (item) key = fallbackKey;
-      }
-      if (!item) continue;
-      this.leased.delete(key);
+      const entry = this.entries.get(rawId) ?? this.entries.get(`:${rawId}`);
+      if (!entry?.lease || entry.lease.id !== leaseId || entry.lease.until <= now) continue;
       if (requeue) {
-        if (this.pending.length < MAX_QUEUE) this.pending.unshift(item);
-        else this.dropped++;
+        entry.lease = void 0;
+        entry.retryAt = now + Math.min(6e4, 2e3 * 2 ** Math.min(entry.retries++, 5));
       } else {
+        this.entries.delete(entry.item.id);
+        this.remember(entry.item.id);
         this.acked++;
       }
       count++;
@@ -374,9 +420,12 @@ var EventQueue = class {
     return count;
   }
   stats() {
+    const now = this.now();
+    let leased = 0;
+    for (const entry of this.entries.values()) if (entry.lease && entry.lease.until > now) leased++;
     return {
-      queued: this.pending.length,
-      leased: this.leased.size,
+      queued: this.entries.size - leased,
+      leased,
       received: this.received,
       filtered: this.filtered,
       dropped: this.dropped,
@@ -433,8 +482,15 @@ function parseConfigTargets(body, fallbackScope) {
       const existing = byKey.get(key);
       if (existing) {
         existing.scope = widerScope(existing.scope, scope2);
+        if (item.receiveUnbound === true || Boolean(existing.sourceReply) !== (item.sourceReply === true)) existing.receiveUnbound = true;
+        if (item.sourceReply === true) existing.sourceReply = true;
       } else if (byKey.size < MAX_PROFILES) {
-        byKey.set(key, { ...profile2 ? { profile: profile2 } : {}, scope: scope2 });
+        byKey.set(key, {
+          ...profile2 ? { profile: profile2 } : {},
+          scope: scope2,
+          ...item.sourceReply === true ? { sourceReply: true } : {},
+          ...item.receiveUnbound === true ? { receiveUnbound: true } : {}
+        });
       }
     }
     return { ...enabled !== void 0 ? { enabled } : {}, targets: [...byKey.values()] };
@@ -533,9 +589,11 @@ async function startBridge(config, options) {
     if (closing || !enabled || workers.get(worker.key) !== worker) return;
     const gen = worker.generation;
     worker.state = "connecting";
+    const account = worker.sourceReply ? resolveReplyProfile(await execLarkJson(command, ["profile", "list"], env) ?? "", worker.profile) : void 0;
+    const selector = account?.appId ?? worker.profile;
     let ready = false;
     try {
-      ready = Boolean(await checkBotReady(worker.profile));
+      ready = Boolean(await checkBotReady(selector));
     } catch {
       ready = false;
     }
@@ -545,17 +603,24 @@ async function startBridge(config, options) {
       scheduleWorkerStart(worker, LOGIN_RETRY_MS);
       return;
     }
-    if (!worker.botOpenId) {
-      try {
-        worker.botOpenId = await resolveBotOpenId(worker.profile);
-      } catch {
-        worker.botOpenId = void 0;
-      }
-      if (closing || !enabled || worker.generation !== gen || workers.get(worker.key) !== worker) return;
+    let botOpenId;
+    try {
+      botOpenId = await resolveBotOpenId(selector);
+    } catch {
+      botOpenId = void 0;
     }
-    const args = [...profileArgs(worker.profile), "event", "consume", EVENT_KEY, "--as", "bot"];
+    if (closing || !enabled || worker.generation !== gen || workers.get(worker.key) !== worker) return;
+    const bound = account && botOpenId ? { ...account, botOpenId } : void 0;
+    worker.replyReady = Boolean(bound);
+    if (worker.sourceReply && !bound && !worker.receiveUnbound) {
+      worker.state = "login-required";
+      scheduleWorkerStart(worker, LOGIN_RETRY_MS);
+      return;
+    }
+    const args = [...profileArgs(selector), "event", "consume", EVENT_KEY, "--as", "bot"];
     const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true });
     worker.child = child;
+    if (worker.sourceReply && !bound) scheduleWorkerStart(worker, LOGIN_RETRY_MS);
     child.stdin.on("error", () => void 0);
     worker.readyTimer = setTimeout(() => {
       worker.readyTimer = void 0;
@@ -581,11 +646,11 @@ async function startBridge(config, options) {
           markListening();
           const event = parseEventLine(line);
           if (!event) return;
-          const outcome = queue.push(event, worker.scope, worker.profile, worker.botOpenId);
+          const outcome = queue.push(event, worker.scope, worker.profile, botOpenId, bound);
           if (outcome !== "duplicate") {
             worker.received++;
             if (outcome === "filtered") worker.filtered++;
-            else worker.lastEventAt = (/* @__PURE__ */ new Date()).toISOString();
+            else if (outcome === "enqueued") worker.lastEventAt = (/* @__PURE__ */ new Date()).toISOString();
           }
         },
         () => restartWorkerOnFailure(worker, gen)
@@ -664,12 +729,17 @@ async function startBridge(config, options) {
       const existing = workers.get(key);
       if (existing) {
         existing.scope = target.scope;
-        if (existing.state === "login-required") void launchWorker(existing);
+        const changed = existing.sourceReply !== target.sourceReply || existing.receiveUnbound !== target.receiveUnbound;
+        existing.sourceReply = target.sourceReply;
+        existing.receiveUnbound = target.receiveUnbound;
+        if (changed || existing.state === "login-required") void launchWorker(existing);
       } else {
         const worker = {
           key,
           ...target.profile ? { profile: target.profile } : {},
           scope: target.scope,
+          ...target.sourceReply ? { sourceReply: true } : {},
+          ...target.receiveUnbound ? { receiveUnbound: true } : {},
           state: "connecting",
           restartAttempt: 0,
           generation: 0,
@@ -703,6 +773,7 @@ async function startBridge(config, options) {
       ...worker.profile ? { profile: worker.profile } : {},
       scope: worker.scope,
       state: worker.state,
+      ...worker.sourceReply ? { replyReady: worker.replyReady === true } : {},
       received: worker.received,
       filtered: worker.filtered,
       ...worker.lastEventAt ? { lastEventAt: worker.lastEventAt } : {}
@@ -742,7 +813,8 @@ async function startBridge(config, options) {
     if (request.method === "POST" && url.pathname === "/events/pull") {
       void readJsonBody(request).then((body) => {
         const limit = body && typeof body === "object" && typeof body.limit === "number" ? body.limit : 8;
-        sendJson(response, 200, { events: queue.pull(limit) });
+        const leaseIds = Boolean(body && typeof body === "object" && body.leaseIds === true);
+        sendJson(response, 200, { events: queue.pull(limit, leaseIds) });
       }).catch(() => sendJson(response, 400, { error: "invalid-request" }));
       return;
     }
@@ -751,7 +823,7 @@ async function startBridge(config, options) {
         const record = body && typeof body === "object" ? body : {};
         const rawList = Array.isArray(record.ids) ? record.ids : Array.isArray(record.messageIds) ? record.messageIds : [];
         const ids = rawList.filter((item) => typeof item === "string");
-        const count = queue.ack(ids, record.requeue === true);
+        const count = queue.ack(ids, record.requeue === true, typeof record.leaseId === "string" ? record.leaseId : void 0);
         sendJson(response, 200, { acked: count });
       }).catch(() => sendJson(response, 400, { error: "invalid-request" }));
       return;

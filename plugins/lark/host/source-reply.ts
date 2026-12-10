@@ -1,0 +1,107 @@
+// The Host retains this binding for the original input only. A draft contributes just its text.
+import { createHash } from 'node:crypto'
+import {
+  cleanText, parseBotOpenId, profileArgs, resolveReplyProfile, validChatId, validMessageId,
+  validOpenId, type LarkRoute, type QueuedLarkEvent,
+} from '../service/lark.ts'
+
+export interface SourceReply {
+  account: string
+  destination: string
+  message: string
+  target: Record<string, string>
+  receivedAt?: string
+  conversation?: { key: string; kind: 'private' | 'group-mention' }
+}
+
+export interface SourceReplyInput {
+  target: Readonly<Record<string, string>>
+  text: string
+  operationId: string
+  signal: AbortSignal
+  authorize(): void
+}
+
+export type SourceReplyResult = { status: 'sent'; receipt: string } | { status: 'unknown' | 'unavailable' }
+type Result = { code: number | null; signal: string | null; timedOut: boolean; stdout: string }
+type Invoke = (args: readonly string[], options: { signal: AbortSignal; input?: string }) => Promise<Result>
+
+const routeHash = (route: LarkRoute): string => createHash('sha256').update(JSON.stringify(route)).digest('hex')
+const succeeded = (res: Result): boolean => res.code === 0 && res.signal === null && !res.timedOut
+
+export function sourceReply(item: QueuedLarkEvent, route: LarkRoute, conversationReplies = false): SourceReply | undefined {
+  const { account, event } = item
+  if (!account || !validOpenId(account.botOpenId) || !validChatId(event.chatId) || !validMessageId(event.messageId)) return undefined
+  const kind = event.chatType === 'p2p' ? 'private'
+    : event.chatType === 'group' && event.mentions.some(mention => mention.id === account.botOpenId) ? 'group-mention' : undefined
+  const canRemember = conversationReplies && kind && event.verifiedAudience && event.senderType === 'user'
+    && validOpenId(event.senderId) && event.senderId !== account.botOpenId
+  const arrival = item.receivedAt ? Date.parse(item.receivedAt) : NaN
+  const reliableTime = Number.isFinite(arrival) && Number.isSafeInteger(event.createdAt)
+  const routeRevision = routeHash(route)
+  return {
+    ...(canRemember && reliableTime ? { receivedAt: new Date(Math.min(arrival, event.createdAt!)).toISOString() } : {}),
+    ...(canRemember ? { conversation: {
+      kind,
+      key: createHash('sha256').update(JSON.stringify([routeRevision, account.profile, account.appId, account.botOpenId,
+        kind, event.chatId, kind === 'private' ? event.senderId : null])).digest('hex'),
+    } } : {}),
+    account: `${account.profile}（机器人）`,
+    destination: `${event.chatType === 'group' ? '群聊' : '私聊'} · ${event.chatId}`,
+    message: cleanText(event.content.replace(/\r\n?/gu, '\n'), 300) || `（${cleanText(event.messageType, 30)} 消息）`,
+    target: {
+      route: route.id, routeHash: routeRevision, profile: account.profile,
+      app: account.appId, bot: account.botOpenId, chat: event.chatId, message: event.messageId,
+      ...(event.threadId ? { thread: 'true' } : {}),
+    },
+  }
+}
+
+export async function sendSourceReply(
+  { target, text, operationId, signal, authorize }: SourceReplyInput,
+  currentRoute: () => LarkRoute | undefined,
+  invoke: Invoke,
+): Promise<SourceReplyResult> {
+  const route = currentRoute()
+  const matchesRoute = (now: LarkRoute | undefined) =>
+    now?.enabled && now.sourceReply === true && now.id === target.route && routeHash(now) === target.routeHash
+  if (!route || !matchesRoute(route) || !validMessageId(target.message) || !validChatId(target.chat)
+    || !validOpenId(target.bot) || !text.trim() || text.length > 4000 || signal.aborted
+    || !/^[A-Za-z0-9_-]{1,50}$/u.test(operationId)) return { status: 'unavailable' }
+
+  try {
+    const profiles = await invoke(['profile', 'list'], { signal })
+    const current = succeeded(profiles) && resolveReplyProfile(profiles.stdout, route.profile)
+    if (!current || current.profile !== target.profile || current.appId !== target.app) return { status: 'unavailable' }
+    const info = await invoke([...profileArgs(current.appId), 'api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'json'], { signal })
+    if (!succeeded(info) || parseBotOpenId(info.stdout) !== target.bot || !matchesRoute(currentRoute()) || signal.aborted) {
+      return { status: 'unavailable' }
+    }
+    authorize()
+  } catch {
+    return { status: 'unavailable' }
+  }
+
+  try {
+    // Raw text in the API JSON keeps the reviewed string intact, including whitespace and literal
+    // @mentions. The message body travels on stdin. The operation ID is stable across Host restarts.
+    const data = {
+      msg_type: 'text', content: JSON.stringify({ text }), uuid: operationId,
+      ...(target.thread === 'true' ? { reply_in_thread: true } : {}),
+    }
+    const result = await invoke([
+      ...profileArgs(target.app), 'api', 'POST', `/open-apis/im/v1/messages/${target.message}/reply`,
+      '--as', 'bot', '--data', '-', '--format', 'json',
+    ], { signal, input: JSON.stringify(data) })
+    if (succeeded(result)) {
+      const response = JSON.parse(result.stdout) as { ok?: unknown; data?: { message_id?: unknown; chat_id?: unknown } } | null
+      const receipt = response?.data?.message_id
+      if (response?.ok === true && typeof receipt === 'string' && validMessageId(receipt) && receipt !== target.message && response.data?.chat_id === target.chat) {
+        return { status: 'sent', receipt }
+      }
+    }
+  } catch {
+    // Once POST may have reached Lark, absence of a verifiable receipt is inconclusive.
+  }
+  return { status: 'unknown' }
+}

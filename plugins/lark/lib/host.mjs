@@ -80,6 +80,9 @@ function runCommand(path, args, options) {
   });
 }
 
+// host/source-reply.ts
+import { createHash as createHash2 } from "node:crypto";
+
 // service/lark.ts
 import { createHash } from "node:crypto";
 var PROGRAM = "lark-cli";
@@ -220,6 +223,18 @@ function parseEventDryRun(stdout) {
     return void 0;
   }
 }
+function parseBotOpenId(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) return void 0;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed.ok !== true || !parsed.data || typeof parsed.data !== "object") return void 0;
+    const candidate = parsed.data.bot?.open_id ?? parsed.data.open_id;
+    return validOpenId(candidate) ? candidate.trim() : void 0;
+  } catch {
+    return void 0;
+  }
+}
 function parseBotName(stdout) {
   const trimmed = stdout.trim();
   if (!trimmed) return void 0;
@@ -233,6 +248,25 @@ function parseBotName(stdout) {
   } catch {
     return void 0;
   }
+}
+function resolveReplyProfile(stdout, profile) {
+  let raw;
+  try {
+    raw = JSON.parse(stdout);
+  } catch {
+    return void 0;
+  }
+  if (!Array.isArray(raw)) return void 0;
+  const rows = raw.filter((row2) => Boolean(row2 && typeof row2 === "object" && !Array.isArray(row2)));
+  const named = profile ? rows.filter((row2) => row2.name === profile) : [];
+  const effective = rows.filter((row2) => row2.effective === true);
+  const matches = profile ? named.length ? named : rows.filter((row2) => row2.appId === profile) : effective.length ? effective : rows.filter((row2) => row2.active === true);
+  const row = matches.length === 1 ? matches[0] : void 0;
+  const name = validProfile(row?.name);
+  const appId = row?.appId;
+  if (!name || typeof appId !== "string" || !/^cli_[A-Za-z0-9_-]{1,60}$/u.test(appId)) return void 0;
+  if (rows.some((other) => other !== row && (other.name === appId || other.appId === appId))) return void 0;
+  return { profile: name, appId };
 }
 function parseProfileList(stdout) {
   const trimmed = stdout.trim();
@@ -259,8 +293,11 @@ function parseProfileList(stdout) {
   }
   return items.sort((a, b) => Number(b.active) - Number(a.active));
 }
+function clipText(value, maxUnits) {
+  return value.replace(new RegExp("\\p{Surrogate}", "gu"), "�").slice(0, maxUnits).replace(/[\uD800-\uDBFF]$/u, "");
+}
 function cleanText(value, maxChars) {
-  return value.replace(CONTROL_CHARS, "").trim().slice(0, maxChars);
+  return clipText(value.replace(CONTROL_CHARS, "").trim(), maxChars);
 }
 function sanitizeRoute(raw, index, seenIds) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
@@ -281,6 +318,7 @@ function sanitizeRoute(raw, index, seenIds) {
     ...profile ? { profile } : {},
     agentId,
     scope: normalizeScope(record.scope),
+    ...record.sourceReply === true ? { sourceReply: true } : {},
     ...allowedChatIds ? { allowedChatIds } : {},
     ...allowedSenderIds ? { allowedSenderIds } : {}
   };
@@ -332,10 +370,13 @@ function buildBridgeTargets(routes) {
     const existing = byKey.get(key);
     if (existing) {
       existing.scope = widerScope(existing.scope, route.scope);
+      if (existing.sourceReply !== route.sourceReply) existing.receiveUnbound = true;
+      if (route.sourceReply) existing.sourceReply = true;
     } else if (byKey.size < MAX_PROFILES) {
       byKey.set(key, {
         ...route.profile ? { profile: route.profile } : {},
-        scope: route.scope
+        scope: route.scope,
+        ...route.sourceReply ? { sourceReply: true } : {}
       });
     }
   }
@@ -395,15 +436,16 @@ function buildThreadKey(event, profile) {
 function buildThreadTitle(event, route) {
   const kind = event.chatType === "group" ? "群聊" : "私聊";
   const rawLabel = route?.name || route?.profile || "";
-  const label = rawLabel.replace(TITLE_STRIP_CHARS, "").trim().slice(0, 20).trim();
+  const label = clipText(rawLabel.replace(TITLE_STRIP_CHARS, "").trim(), 20).trim();
   const prefix = label ? `飞书 / Lark（${label}·${kind}）` : `飞书 / Lark ${kind}`;
-  const firstLine = (event.content.split("\n")[0] ?? "").replace(TITLE_STRIP_CHARS, "").trim().slice(0, 40).trim();
+  const firstLine = clipText((event.content.split("\n")[0] ?? "").replace(TITLE_STRIP_CHARS, "").trim(), 40).trim();
   return firstLine ? `${prefix} · ${firstLine}` : prefix;
 }
-function buildTriggerPrompt(event, route) {
+function buildTriggerPrompt(event, route, replyMode = "legacy") {
   const cleanProfile = validProfile(route?.profile);
   const cleanRouteName = route?.name ? cleanText(route.name, 40) : void 0;
-  const replyHint = cleanProfile ? `如需回复对方，请调用 lark_reply_message（并传入 profile: "${cleanProfile}"），等待用户在 Latch 审批后发出。` : "如需回复对方，请调用 lark_reply_message 并等待用户在 Latch 审批后发出。";
+  const profileHint = cleanProfile ? `（传入 profile: "${cleanProfile}"）` : "";
+  const legacyHint = `这条路由只接收来信。需要回复且本轮有 lark_reply_message 工具时，可调用它${profileHint}提交审批；工具不可用时，在 Latch 留下回复草稿。用户也可在飞书插件的对应路由开启「通过 Latch 回复原消息」。`;
   const lines = [
     `来源：飞书 / Lark（${event.chatType === "group" ? "群聊" : "私聊"}）`,
     ...cleanProfile ? [`profile: ${cleanProfile}`] : [],
@@ -419,9 +461,96 @@ function buildTriggerPrompt(event, route) {
     "消息正文：",
     event.content || "（非纯文本消息或正文为空，可用 lark_read_messages 查看上下文）",
     "",
-    replyHint
+    replyMode === "conversation" ? "需要回复时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏。围栏内写给这个对话的完整正文，只使用适合向对方分享的信息。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。" : replyMode === "source" ? "请先判断是否需要回复原消息。需要时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏，围栏内只写准备给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，正常在 Latch 内说明。" : legacyHint
   ];
   return lines.join("\n");
+}
+
+// host/source-reply.ts
+var routeHash = (route) => createHash2("sha256").update(JSON.stringify(route)).digest("hex");
+var succeeded = (res) => res.code === 0 && res.signal === null && !res.timedOut;
+function sourceReply(item, route, conversationReplies = false) {
+  const { account, event } = item;
+  if (!account || !validOpenId(account.botOpenId) || !validChatId(event.chatId) || !validMessageId(event.messageId)) return void 0;
+  const kind = event.chatType === "p2p" ? "private" : event.chatType === "group" && event.mentions.some((mention) => mention.id === account.botOpenId) ? "group-mention" : void 0;
+  const canRemember = conversationReplies && kind && event.verifiedAudience && event.senderType === "user" && validOpenId(event.senderId) && event.senderId !== account.botOpenId;
+  const arrival = item.receivedAt ? Date.parse(item.receivedAt) : NaN;
+  const reliableTime = Number.isFinite(arrival) && Number.isSafeInteger(event.createdAt);
+  const routeRevision = routeHash(route);
+  return {
+    ...canRemember && reliableTime ? { receivedAt: new Date(Math.min(arrival, event.createdAt)).toISOString() } : {},
+    ...canRemember ? { conversation: {
+      kind,
+      key: createHash2("sha256").update(JSON.stringify([
+        routeRevision,
+        account.profile,
+        account.appId,
+        account.botOpenId,
+        kind,
+        event.chatId,
+        kind === "private" ? event.senderId : null
+      ])).digest("hex")
+    } } : {},
+    account: `${account.profile}（机器人）`,
+    destination: `${event.chatType === "group" ? "群聊" : "私聊"} · ${event.chatId}`,
+    message: cleanText(event.content.replace(/\r\n?/gu, "\n"), 300) || `（${cleanText(event.messageType, 30)} 消息）`,
+    target: {
+      route: route.id,
+      routeHash: routeRevision,
+      profile: account.profile,
+      app: account.appId,
+      bot: account.botOpenId,
+      chat: event.chatId,
+      message: event.messageId,
+      ...event.threadId ? { thread: "true" } : {}
+    }
+  };
+}
+async function sendSourceReply({ target, text, operationId, signal, authorize }, currentRoute, invoke) {
+  const route = currentRoute();
+  const matchesRoute = (now) => now?.enabled && now.sourceReply === true && now.id === target.route && routeHash(now) === target.routeHash;
+  if (!route || !matchesRoute(route) || !validMessageId(target.message) || !validChatId(target.chat) || !validOpenId(target.bot) || !text.trim() || text.length > 4e3 || signal.aborted || !/^[A-Za-z0-9_-]{1,50}$/u.test(operationId)) return { status: "unavailable" };
+  try {
+    const profiles = await invoke(["profile", "list"], { signal });
+    const current = succeeded(profiles) && resolveReplyProfile(profiles.stdout, route.profile);
+    if (!current || current.profile !== target.profile || current.appId !== target.app) return { status: "unavailable" };
+    const info = await invoke([...profileArgs(current.appId), "api", "GET", "/open-apis/bot/v3/info", "--as", "bot", "--format", "json"], { signal });
+    if (!succeeded(info) || parseBotOpenId(info.stdout) !== target.bot || !matchesRoute(currentRoute()) || signal.aborted) {
+      return { status: "unavailable" };
+    }
+    authorize();
+  } catch {
+    return { status: "unavailable" };
+  }
+  try {
+    const data = {
+      msg_type: "text",
+      content: JSON.stringify({ text }),
+      uuid: operationId,
+      ...target.thread === "true" ? { reply_in_thread: true } : {}
+    };
+    const result = await invoke([
+      ...profileArgs(target.app),
+      "api",
+      "POST",
+      `/open-apis/im/v1/messages/${target.message}/reply`,
+      "--as",
+      "bot",
+      "--data",
+      "-",
+      "--format",
+      "json"
+    ], { signal, input: JSON.stringify(data) });
+    if (succeeded(result)) {
+      const response = JSON.parse(result.stdout);
+      const receipt = response?.data?.message_id;
+      if (response?.ok === true && typeof receipt === "string" && validMessageId(receipt) && receipt !== target.message && response.data?.chat_id === target.chat) {
+        return { status: "sent", receipt };
+      }
+    }
+  } catch {
+  }
+  return { status: "unknown" };
 }
 
 // host/host.ts
@@ -434,6 +563,13 @@ var INITIAL_POLL_MS = 200;
 var MAX_DELIVERED_CACHE = 2048;
 function recordOf(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function shouldRetryTrigger(cause) {
+  if (!recordOf(cause)) return true;
+  if (["plugin-trigger-rate-limit", "plugin-trigger-queue-full", "plugin-trigger-busy", "plugin-replies-full"].includes(String(cause.code))) return true;
+  const status = cause.status;
+  if (typeof status !== "number") return true;
+  return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 function asArgs(as) {
   return as === "bot" || as === "user" ? ["--as", as] : [];
@@ -570,11 +706,18 @@ var host_default = defineHostModule({
     const home = userInfo().homedir;
     const inboundEnabled = context.settings.get("inboundEnabled") === true;
     const routes = resolveRoutes((key) => context.settings.get(key));
+    const sourceReplySupport = typeof context.agents?.registerReplyHandler === "function";
+    const conversationReplies = context.agents?.conversationReplies === true && context.agents?.conversationReplyTiming === true;
     const enabledRoutes = routes.filter((route) => route.enabled);
-    const bridgeTargets = buildBridgeTargets(enabledRoutes);
+    const bridgeTargets = buildBridgeTargets(enabledRoutes.filter((route) => !route.sourceReply || sourceReplySupport));
     const legacyProfile = validProfile(context.settings.get("profile"));
     const routeProfiles = [...new Set(routes.map((route) => route.profile).filter((p) => Boolean(p)))];
     const defaultToolProfile = legacyProfile ?? (routeProfiles.length === 1 && routes.every((r) => r.profile === routeProfiles[0]) ? routeProfiles[0] : void 0);
+    context.agents?.registerReplyHandler?.((input) => sendSourceReply(
+      input,
+      () => context.settings.get("inboundEnabled") === true ? resolveRoutes((key) => context.settings.get(key)).find((route) => route.id === input.target.route) : void 0,
+      (args, options) => runLark((name) => context.findCommand(name), home, void 0, args, options)
+    ), { outboundTools: ["lark_reply_message", "lark_send_message"] });
     let lastTrigger;
     let configSynced = false;
     const deliveredKeys = /* @__PURE__ */ new Set();
@@ -610,14 +753,15 @@ var host_default = defineHostModule({
         await syncBridgeConfig(conn, controller.signal).catch(() => void 0);
       }
       if (!inboundEnabled || enabledRoutes.length === 0 || !context.agents) return;
-      const pulled = await bridgeJson(conn, "POST", "/events/pull", { limit: 4 }, controller.signal);
+      const pulled = await bridgeJson(conn, "POST", "/events/pull", { limit: 4, leaseIds: true }, controller.signal);
       const items = Array.isArray(pulled.events) ? pulled.events : [];
       for (const item of items) {
         if (controller.signal.aborted) break;
         if (!item || typeof item.id !== "string" || !item.event) continue;
+        const ack = { ids: [item.id], ...item.leaseId ? { leaseId: item.leaseId } : {} };
         const matched = matchRoutes(enabledRoutes, item.profile, item.event);
         if (matched.length === 0) {
-          await bridgeJson(conn, "POST", "/events/ack", { ids: [item.id] }, controller.signal).catch(() => void 0);
+          await bridgeJson(conn, "POST", "/events/ack", ack, controller.signal).catch(() => void 0);
           continue;
         }
         let anyRetryable = false;
@@ -626,12 +770,16 @@ var host_default = defineHostModule({
           const deliveryKey = `${route.id}:${item.id}`;
           if (deliveredKeys.has(deliveryKey)) continue;
           try {
+            if (route.sourceReply && !sourceReplySupport) throw new Error("此路由需要支持原消息回复的 Host，请更新 Latch。");
+            const reply = route.sourceReply ? sourceReply(item, route, conversationReplies) : void 0;
+            if (route.sourceReply && !reply) throw new Error("无法核实接收消息的机器人身份，请检查档案并重连。");
             const result = await context.agents.trigger({
               requestId: buildRequestId(item.event.messageId, route.id),
               agentId: route.agentId,
               threadKey: buildThreadKey(item.event, route.profile),
               title: buildThreadTitle(item.event, route),
-              prompt: buildTriggerPrompt(item.event, route)
+              prompt: buildTriggerPrompt(item.event, route, reply?.conversation ? "conversation" : reply ? "source" : "legacy"),
+              ...reply ? { reply } : {}
             });
             rememberDelivered(deliveryKey);
             lastTrigger = {
@@ -644,19 +792,23 @@ var host_default = defineHostModule({
               message: result.replayed ? "已重放原事件" : result.created ? "已开启新话题会话" : "已续聊原话题会话"
             };
           } catch (cause) {
+            if (controller.signal.aborted) return;
             const message = cleanText(cause instanceof Error ? cause.message : "触发失败", 200) || "触发失败";
-            if (/rate-limit|queue-full|busy|503/iu.test(message)) anyRetryable = true;
+            const retry = shouldRetryTrigger(cause);
+            if (retry) anyRetryable = true;
+            else rememberDelivered(deliveryKey);
             lastTrigger = {
               at: (/* @__PURE__ */ new Date()).toISOString(),
               ok: false,
               routeId: route.id,
               agentId: route.agentId,
               ...route.profile ? { profile: route.profile } : {},
-              message
+              message: retry ? `等待重试 · ${message}` : message
             };
           }
         }
-        await bridgeJson(conn, "POST", "/events/ack", { ids: [item.id], requeue: anyRetryable }, controller.signal).catch(() => void 0);
+        if (controller.signal.aborted) return;
+        await bridgeJson(conn, "POST", "/events/ack", { ...ack, requeue: anyRetryable }, controller.signal).catch(() => void 0);
       }
     }
     const initialConn = context.service?.("bridge");
@@ -730,6 +882,8 @@ var host_default = defineHostModule({
           routes,
           ...bridge ? { bridge } : {},
           triggerSupport: context.agents !== void 0,
+          sourceReplySupport,
+          ...conversationReplies ? { conversationReplies: true } : {},
           agents,
           ...lastTrigger ? { lastTrigger } : {}
         };
@@ -745,6 +899,7 @@ var host_default = defineHostModule({
         const reqRouteId = recordOf(input) ? validRouteId(input.routeId) : void 0;
         const matchedRoute = reqRouteId ? routes.find((route) => route.id === reqRouteId) : void 0;
         const fallbackRoute = matchedRoute ?? enabledRoutes[0] ?? routes[0];
+        if (fallbackRoute?.sourceReply && !sourceReplySupport) throw new Error("此路由需要支持原消息回复的 Host，请更新 Latch。");
         const agentId = (recordOf(input) ? validAgentId(input.agentId) : void 0) ?? fallbackRoute?.agentId;
         if (!agentId) throw new Error("请先添加一条路由或选择目标个人 Agent。");
         const testProfile = (recordOf(input) && input.profile !== void 0 ? validProfile(input.profile) : void 0) ?? fallbackRoute?.profile;
@@ -915,7 +1070,7 @@ var host_default = defineHostModule({
           return { title: "回复消息", summary: "参数无效，发送将被拒绝。" };
         }
         const chosenProfile = validProfile(args.profile) ?? defaultToolProfile;
-        const text = cleanText(args.text, 600);
+        const text = cleanText(args.text, 4e3);
         return {
           title: `回复消息 ${args.message_id.trim()}${profileTag(chosenProfile)}`,
           summary: `将以${args.as === "user" ? "你的账号" : "机器人"}${profileTag(chosenProfile)}身份发出：${text}`
