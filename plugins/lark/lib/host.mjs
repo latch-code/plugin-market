@@ -299,7 +299,10 @@ function clipText(value, maxUnits) {
 function cleanText(value, maxChars) {
   return clipText(value.replace(CONTROL_CHARS, "").trim(), maxChars);
 }
-function sanitizeRoute(raw, index, seenIds) {
+function invalidRestriction(raw, normalized) {
+  return raw != null && !normalized && (typeof raw !== "string" || raw.trim().length > 0);
+}
+function sanitizeRoute(raw, index, seenIds, conversationDefaults = false) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
   const record = raw;
   const agentId = validAgentId(record.agentId);
@@ -311,6 +314,7 @@ function sanitizeRoute(raw, index, seenIds) {
   const profile = validProfile(record.profile);
   const allowedChatIds = normalizeAllowlistString(record.allowedChatIds, validChatId);
   const allowedSenderIds = normalizeAllowlistString(record.allowedSenderIds, validOpenId);
+  if (conversationDefaults && (invalidRestriction(record.profile, profile) || invalidRestriction(record.allowedChatIds, allowedChatIds) || invalidRestriction(record.allowedSenderIds, allowedSenderIds))) return void 0;
   return {
     id,
     ...name ? { name } : {},
@@ -318,12 +322,12 @@ function sanitizeRoute(raw, index, seenIds) {
     ...profile ? { profile } : {},
     agentId,
     scope: normalizeScope(record.scope),
-    ...record.sourceReply === true ? { sourceReply: true } : {},
+    ...typeof record.sourceReply === "boolean" ? { sourceReply: record.sourceReply } : conversationDefaults ? { sourceReply: true } : {},
     ...allowedChatIds ? { allowedChatIds } : {},
     ...allowedSenderIds ? { allowedSenderIds } : {}
   };
 }
-function parseRoutes(raw) {
+function parseRoutes(raw, conversationDefaults = false) {
   if (typeof raw !== "string") return void 0;
   const trimmed = raw.trim();
   if (!trimmed) return void 0;
@@ -337,19 +341,22 @@ function parseRoutes(raw) {
   const seenIds = /* @__PURE__ */ new Set();
   const routes = [];
   for (let i = 0; i < parsed.length && routes.length < MAX_ROUTES; i++) {
-    const route = sanitizeRoute(parsed[i], i, seenIds);
+    const route = sanitizeRoute(parsed[i], i, seenIds, conversationDefaults);
     if (route) routes.push(route);
   }
   return routes;
 }
-function resolveRoutes(read) {
-  const parsed = parseRoutes(read("routesJson"));
+function resolveRoutes(read, conversationDefaults = false) {
+  const stored = read("routesJson");
+  const parsed = parseRoutes(stored, conversationDefaults);
   if (parsed !== void 0) return parsed;
+  if (conversationDefaults && typeof stored === "string" && stored.trim()) return [];
   const legacyAgent = validAgentId(read("targetAgentId"));
   if (!legacyAgent) return [];
   const profile = validProfile(read("profile"));
   const allowedChatIds = normalizeAllowlistString(read("allowedChatIds"), validChatId);
   const allowedSenderIds = normalizeAllowlistString(read("allowedSenderIds"), validOpenId);
+  if (conversationDefaults && (invalidRestriction(read("profile"), profile) || invalidRestriction(read("allowedChatIds"), allowedChatIds) || invalidRestriction(read("allowedSenderIds"), allowedSenderIds))) return [];
   return [
     {
       id: "default",
@@ -357,6 +364,7 @@ function resolveRoutes(read) {
       ...profile ? { profile } : {},
       agentId: legacyAgent,
       scope: normalizeScope(read("chatScope")),
+      ...conversationDefaults ? { sourceReply: true } : {},
       ...allowedChatIds ? { allowedChatIds } : {},
       ...allowedSenderIds ? { allowedSenderIds } : {}
     }
@@ -370,7 +378,7 @@ function buildBridgeTargets(routes) {
     const existing = byKey.get(key);
     if (existing) {
       existing.scope = widerScope(existing.scope, route.scope);
-      if (existing.sourceReply !== route.sourceReply) existing.receiveUnbound = true;
+      if (Boolean(existing.sourceReply) !== (route.sourceReply === true)) existing.receiveUnbound = true;
       if (route.sourceReply) existing.sourceReply = true;
     } else if (byKey.size < MAX_PROFILES) {
       byKey.set(key, {
@@ -403,6 +411,11 @@ function matchRoutes(routes, sourceProfile, event) {
     }
   }
   return matched;
+}
+function chatLabel(value) {
+  if (typeof value !== "string") return void 0;
+  const label = clipText(value.replace(TITLE_STRIP_CHARS, "").trim(), 80);
+  return label && !validOpenId(label) && !validChatId(label) ? label : void 0;
 }
 function shouldForwardEvent(event, filter) {
   if (event.senderType === "bot") return false;
@@ -445,7 +458,7 @@ function buildTriggerPrompt(event, route, replyMode = "legacy") {
   const cleanProfile = validProfile(route?.profile);
   const cleanRouteName = route?.name ? cleanText(route.name, 40) : void 0;
   const profileHint = cleanProfile ? `（传入 profile: "${cleanProfile}"）` : "";
-  const legacyHint = `这条路由只接收来信。需要回复且本轮有 lark_reply_message 工具时，可调用它${profileHint}提交审批；工具不可用时，在 Latch 留下回复草稿。用户也可在飞书插件的对应路由开启「通过 Latch 回复原消息」。`;
+  const legacyHint = `这条路由只接收来信。需要回复且本轮有 lark_reply_message 工具时，可调用它${profileHint}提交审批；工具不可用时，在 Latch 留下回复草稿。`;
   const lines = [
     `来源：飞书 / Lark（${event.chatType === "group" ? "群聊" : "私聊"}）`,
     ...cleanProfile ? [`profile: ${cleanProfile}`] : [],
@@ -461,7 +474,7 @@ function buildTriggerPrompt(event, route, replyMode = "legacy") {
     "消息正文：",
     event.content || "（非纯文本消息或正文为空，可用 lark_read_messages 查看上下文）",
     "",
-    replyMode === "conversation" ? "需要回复时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏。围栏内写给这个对话的完整正文，只使用适合向对方分享的信息。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。" : replyMode === "source" ? "请先判断是否需要回复原消息。需要时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏，围栏内只写准备给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，正常在 Latch 内说明。" : legacyHint
+    replyMode === "conversation" ? "需要回复时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏。围栏内写给这个对话的完整正文，只使用适合向对方分享的信息。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。" : replyMode === "source" ? "请先判断是否需要回复原消息。需要时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏，围栏内只写准备给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，正常在 Latch 内说明。" : replyMode === "receive-only" ? "用户已为此连接选择仅接收来信。将处理结果留在 Latch。" : legacyHint
   ];
   return lines.join("\n");
 }
@@ -469,7 +482,7 @@ function buildTriggerPrompt(event, route, replyMode = "legacy") {
 // host/source-reply.ts
 var routeHash = (route) => createHash2("sha256").update(JSON.stringify(route)).digest("hex");
 var succeeded = (res) => res.code === 0 && res.signal === null && !res.timedOut;
-function sourceReply(item, route, conversationReplies = false) {
+function sourceReply(item, route, conversationReplies = false, conversationDefaults = false) {
   const { account, event } = item;
   if (!account || !validOpenId(account.botOpenId) || !validChatId(event.chatId) || !validMessageId(event.messageId)) return void 0;
   const kind = event.chatType === "p2p" ? "private" : event.chatType === "group" && event.mentions.some((mention) => mention.id === account.botOpenId) ? "group-mention" : void 0;
@@ -477,7 +490,18 @@ function sourceReply(item, route, conversationReplies = false) {
   const arrival = item.receivedAt ? Date.parse(item.receivedAt) : NaN;
   const reliableTime = Number.isFinite(arrival) && Number.isSafeInteger(event.createdAt);
   const routeRevision = routeHash(route);
+  const text = event.content.replace(/\r\n?/gu, "\n");
+  const body = cleanText(text, 2e3);
+  const namedChat = route.allowedChatIds === event.chatId ? chatLabel(route.name) : void 0;
+  const title = (event.chatType === "p2p" ? event.senderName : event.chatName) ?? namedChat;
   return {
+    ...conversationDefaults && event.verifiedAudience ? { chat: {
+      kind: event.chatType === "p2p" ? "private" : "group",
+      ...title ? { title } : {},
+      ...event.senderName ? { sender: event.senderName } : {},
+      body: body || `（${cleanText(event.messageType, 30)} 消息）`,
+      ...body.length < text.length ? { truncated: true } : {}
+    } } : {},
     ...canRemember && reliableTime ? { receivedAt: new Date(Math.min(arrival, event.createdAt)).toISOString() } : {},
     ...canRemember ? { conversation: {
       kind,
@@ -493,7 +517,7 @@ function sourceReply(item, route, conversationReplies = false) {
     } } : {},
     account: `${account.profile}（机器人）`,
     destination: `${event.chatType === "group" ? "群聊" : "私聊"} · ${event.chatId}`,
-    message: cleanText(event.content.replace(/\r\n?/gu, "\n"), 300) || `（${cleanText(event.messageType, 30)} 消息）`,
+    message: cleanText(text, 300) || `（${cleanText(event.messageType, 30)} 消息）`,
     target: {
       route: route.id,
       routeHash: routeRevision,
@@ -705,9 +729,10 @@ var host_default = defineHostModule({
     const context = rawContext;
     const home = userInfo().homedir;
     const inboundEnabled = context.settings.get("inboundEnabled") === true;
-    const routes = resolveRoutes((key) => context.settings.get(key));
     const sourceReplySupport = typeof context.agents?.registerReplyHandler === "function";
     const conversationReplies = context.agents?.conversationReplies === true && context.agents?.conversationReplyTiming === true;
+    const larkConversationDefaults = conversationReplies && sourceReplySupport && context.agents?.larkConversationDefaults === true;
+    const routes = resolveRoutes((key) => context.settings.get(key), larkConversationDefaults);
     const enabledRoutes = routes.filter((route) => route.enabled);
     const bridgeTargets = buildBridgeTargets(enabledRoutes.filter((route) => !route.sourceReply || sourceReplySupport));
     const legacyProfile = validProfile(context.settings.get("profile"));
@@ -715,7 +740,7 @@ var host_default = defineHostModule({
     const defaultToolProfile = legacyProfile ?? (routeProfiles.length === 1 && routes.every((r) => r.profile === routeProfiles[0]) ? routeProfiles[0] : void 0);
     context.agents?.registerReplyHandler?.((input) => sendSourceReply(
       input,
-      () => context.settings.get("inboundEnabled") === true ? resolveRoutes((key) => context.settings.get(key)).find((route) => route.id === input.target.route) : void 0,
+      () => context.settings.get("inboundEnabled") === true ? resolveRoutes((key) => context.settings.get(key), larkConversationDefaults).find((route) => route.id === input.target.route) : void 0,
       (args, options) => runLark((name) => context.findCommand(name), home, void 0, args, options)
     ), { outboundTools: ["lark_reply_message", "lark_send_message"] });
     let lastTrigger;
@@ -764,6 +789,7 @@ var host_default = defineHostModule({
           await bridgeJson(conn, "POST", "/events/ack", ack, controller.signal).catch(() => void 0);
           continue;
         }
+        const singleResponder = matched.filter((route) => route.sourceReply).length === 1;
         let anyRetryable = false;
         for (const route of matched) {
           if (controller.signal.aborted) break;
@@ -771,14 +797,14 @@ var host_default = defineHostModule({
           if (deliveredKeys.has(deliveryKey)) continue;
           try {
             if (route.sourceReply && !sourceReplySupport) throw new Error("此路由需要支持原消息回复的 Host，请更新 Latch。");
-            const reply = route.sourceReply ? sourceReply(item, route, conversationReplies) : void 0;
+            const reply = route.sourceReply ? sourceReply(item, route, conversationReplies && (!larkConversationDefaults || singleResponder), larkConversationDefaults) : void 0;
             if (route.sourceReply && !reply) throw new Error("无法核实接收消息的机器人身份，请检查档案并重连。");
             const result = await context.agents.trigger({
               requestId: buildRequestId(item.event.messageId, route.id),
               agentId: route.agentId,
               threadKey: buildThreadKey(item.event, route.profile),
               title: buildThreadTitle(item.event, route),
-              prompt: buildTriggerPrompt(item.event, route, reply?.conversation ? "conversation" : reply ? "source" : "legacy"),
+              prompt: buildTriggerPrompt(item.event, route, reply?.conversation ? "conversation" : reply ? "source" : route.sourceReply === false ? "receive-only" : "legacy"),
               ...reply ? { reply } : {}
             });
             rememberDelivered(deliveryKey);
@@ -884,6 +910,7 @@ var host_default = defineHostModule({
           triggerSupport: context.agents !== void 0,
           sourceReplySupport,
           ...conversationReplies ? { conversationReplies: true } : {},
+          ...larkConversationDefaults ? { larkConversationDefaults: true } : {},
           agents,
           ...lastTrigger ? { lastTrigger } : {}
         };

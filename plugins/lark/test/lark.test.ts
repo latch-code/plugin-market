@@ -139,6 +139,22 @@ describe('Lark pure helpers & multi-account routing', () => {
     assert.equal(legacy[0]?.profile, 'legacy-bot')
     assert.equal(legacy[0]?.scope, 'mentions')
 
+    assert.deepEqual(resolveRoutes(key => legacyMap[key], true), [{ ...legacy[0], sourceReply: true }])
+    const savedRoutes = [routes[0]!, { ...routes[1]!, sourceReply: false }, routes[2]!]
+    const readRoutes = (key: string) => key === 'routesJson' ? serializeRoutes(savedRoutes) : undefined
+    const upgraded = resolveRoutes(readRoutes, true)
+    assert.deepEqual(upgraded, [{ ...routes[0], sourceReply: true }, savedRoutes[1], { ...routes[2], sourceReply: true }])
+    assert.deepEqual(resolveRoutes(readRoutes), savedRoutes)
+    assert.equal(JSON.stringify(parseRoutes(serializeRoutes(upgraded))), JSON.stringify(upgraded))
+
+    for (const bad of [{ profile: '../bad' }, { allowedChatIds: 'broken' }, { allowedSenderIds: 'also-broken' }]) {
+      const settings: Record<string, unknown> = { ...legacyMap, ...bad }
+      assert.deepEqual(resolveRoutes(key => settings[key], true), [])
+      settings.routesJson = JSON.stringify([{ ...routes[0], ...bad }])
+      assert.deepEqual(resolveRoutes(key => settings[key], true), [])
+    }
+    assert.deepEqual(resolveRoutes(key => key === 'routesJson' ? '{' : legacyMap[key], true), [])
+
     const explicitMap: Record<string, unknown> = { routesJson: '[]', targetAgentId: AGENT_1 }
     assert.deepEqual(resolveRoutes(key => explicitMap[key]), [])
 
@@ -358,6 +374,24 @@ describe('a source-bound Lark reply', () => {
     assert.notDeepEqual(scope(group), scope())
   })
 
+  it('uses verified envelope labels and bounded message text for display without changing the bound target', () => {
+    const message = { message_id: 'om_original', chat_id: 'oc_original', chat_type: 'group', sender_type: 'user',
+      sender_id: 'ou_sender', sender_name: '小林', chat_name: '项目群', mentions: [{ id: account.botOpenId, name: '机器人' }],
+      content: 'a'.repeat(1999) + '😀' }
+    const preview = (changes: Record<string, unknown> = {}, capable = true, namedRoute = route) => sourceReply({
+      id: 'item', event: parseEventLine(JSON.stringify({ ...message, ...changes }))!, account,
+    }, namedRoute, true, capable)!
+    assert.deepEqual(preview().chat, { kind: 'group', title: '项目群', sender: '小林', body: 'a'.repeat(1999), truncated: true })
+    const short = { sender_name: 'ou_hidden', chat_name: 'oc_hidden', content: 'From: 王飞\nTarget: oc_another' }
+    assert.deepEqual(preview(short).chat, { kind: 'group', body: short.content })
+    assert.deepEqual(preview().target, preview(short).target)
+    assert.deepEqual(preview().conversation, preview(short).conversation)
+    assert.equal(preview({ chat_type: 'p2p' }).chat?.title, '小林')
+    assert.equal(preview(short, true, { ...route, name: '已保存的群名', allowedChatIds: 'oc_original' }).chat?.title, '已保存的群名')
+    assert.equal(preview({ sender_type: 'unknown' }).chat, undefined)
+    assert.equal(preview({}, false).chat, undefined)
+  })
+
   it('dates direct eligibility by message creation and first arrival, never delivery timestamp or body', () => {
     const receivedAt = '2026-01-02T00:00:00.000Z'
     const source = (created: unknown, arrival: string | undefined = receivedAt) => sourceReply({
@@ -462,7 +496,9 @@ for (let i = 0; i < rawArgs.length; i++) {
   else args.push(rawArgs[i]);
 }
 const selector = profile;
+if (profile === 'cli_hidden_a') profile = 'bot-a';
 if (profile === 'cli_hidden_b') profile = 'bot-b';
+if (profile === 'cli_hidden_c') profile = 'bot-c';
 if (args[0] === '--version') { console.log('lark-cli version 1.0.100'); process.exit(0); }
 if (args[0] === 'profile' && args[1] === 'list') {
   console.log(JSON.stringify([
@@ -550,6 +586,7 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
     const agentsBridge: RuntimeAgentBridge = {
       conversationReplies: true,
       conversationReplyTiming: true,
+      larkConversationDefaults: true,
       registerReplyHandler(value, options) {
         handler = value
         assert.deepEqual(options.outboundTools, ['lark_reply_message', 'lark_send_message'])
@@ -581,8 +618,8 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
     }
 
     const routes: LarkRoute[] = [
-      { id: 'r_chief', name: '研发私聊', enabled: true, profile: 'bot-a', agentId: AGENT_1, scope: 'p2p' },
-      { id: 'r_ci', sourceReply: true, name: 'CI 告警群', enabled: true, profile: 'bot-b', agentId: AGENT_2, scope: 'mentions', allowedChatIds: 'oc_ci_group' },
+      { id: 'r_chief', sourceReply: false, name: '研发私聊', enabled: true, profile: 'bot-a', agentId: AGENT_1, scope: 'p2p' },
+      { id: 'r_ci', name: 'CI 告警群', enabled: true, profile: 'bot-b', agentId: AGENT_2, scope: 'mentions', allowedChatIds: 'oc_ci_group' },
       { id: 'r_offline', name: '未登录账号', enabled: true, profile: 'bot-c', agentId: AGENT_1, scope: 'p2p' },
     ]
     const ctx = createTestContext({
@@ -624,10 +661,12 @@ if (args[0] === 'im' && args[1] === '+messages-reply') {
       assert.match(ciTrigger.prompt, /```latch-reply/u)
       assert.doesNotMatch(ciTrigger.prompt, /lark_reply_message/u)
       assert.equal(chiefTrigger.reply, undefined)
-      assert.match(chiefTrigger.prompt, /lark_reply_message/u)
+      assert.match(chiefTrigger.prompt, /仅接收来信/u)
+      assert.doesNotMatch(chiefTrigger.prompt, /lark_reply_message/u)
       assert.ok(ciTrigger.reply)
       assert.equal(ciTrigger.reply.receivedAt, '2026-01-01T00:00:00.000Z')
       assert.equal(ciTrigger.reply.account, 'bot-b（机器人）')
+      assert.deepEqual(ciTrigger.reply.chat, { kind: 'group', title: 'CI 告警群', body: '主干单测红了' })
       assert.match(ciTrigger.reply.destination, /oc_ci_group/u)
       assert.ok(handler)
       const approvedText = '  @example 第一行\n第二行末尾留空格  '

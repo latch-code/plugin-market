@@ -20,6 +20,7 @@ var OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{4,128}$/u;
 var MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{4,128}$/u;
 var THREAD_ID_RE = /^omt_[A-Za-z0-9_-]{4,128}$/u;
 var CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\p{Cf}]/gu;
+var TITLE_STRIP_CHARS = /[\p{Cc}\p{Cf}]/gu;
 var MAX_TRIGGER_KEY = 128;
 function cliEnvironment(base, home, extraPath = []) {
   const env = {};
@@ -57,6 +58,9 @@ function widerScope(a, b) {
   if (a === "all" || b === "all") return "all";
   if (a === "mentions" || b === "mentions") return "mentions";
   return "p2p";
+}
+function validChatId(value) {
+  return typeof value === "string" && CHAT_ID_RE.test(value.trim());
 }
 function validOpenId(value) {
   return typeof value === "string" && OPEN_ID_RE.test(value.trim());
@@ -143,6 +147,11 @@ function clipText(value, maxUnits) {
 function cleanText(value, maxChars) {
   return clipText(value.replace(CONTROL_CHARS, "").trim(), maxChars);
 }
+function chatLabel(value) {
+  if (typeof value !== "string") return void 0;
+  const label = clipText(value.replace(TITLE_STRIP_CHARS, "").trim(), 80);
+  return label && !validOpenId(label) && !validChatId(label) ? label : void 0;
+}
 function parseEventLine(line) {
   const trimmed = line.trim();
   if (!trimmed.startsWith("{")) return void 0;
@@ -161,6 +170,8 @@ function parseEventLine(line) {
   const chatType = parsed.chat_type === "group" ? "group" : "p2p";
   const senderType = parsed.sender_type === "bot" ? "bot" : "user";
   const senderId = typeof parsed.sender_id === "string" ? parsed.sender_id.trim() : "";
+  const senderName = parsed.sender_type === "user" && validOpenId(senderId) ? chatLabel(parsed.sender_name) : void 0;
+  const chatName = parsed.chat_type === "group" ? chatLabel(parsed.chat_name) : void 0;
   const messageType = typeof parsed.message_type === "string" ? cleanText(parsed.message_type, 32) || "text" : "text";
   const content = typeof parsed.content === "string" ? cleanText(parsed.content, 8e3) : "";
   const rootId = typeof parsed.root_id === "string" && MESSAGE_ID_RE.test(parsed.root_id.trim()) ? parsed.root_id.trim() : void 0;
@@ -178,6 +189,8 @@ function parseEventLine(line) {
     chatType,
     senderId,
     senderType,
+    ...senderName ? { senderName } : {},
+    ...chatName ? { chatName } : {},
     ...parsed.sender_type === "user" && (parsed.chat_type === "p2p" || parsed.chat_type === "group") ? { verifiedAudience: true } : {},
     messageType,
     content,

@@ -6,8 +6,6 @@ const SERVICE = 'bridge'
 const INSTALL_CMD = 'npm install -g @larksuite/cli'
 const QUICK_CREATE_CMD = 'lark-cli config init --new --name latch-bot --brand feishu'
 const ADD_PROFILE_CMD = 'lark-cli config init --new --name bot-ci --brand feishu'
-const LOGIN_CMD = 'lark-cli auth login'
-const EVENT_KEY = 'im.message.receive_v1'
 const MAX_ROUTES = 16
 const MAX_ROUTES_BYTES = 4000
 const PROFILE_RE = /^[A-Za-z0-9._-]{1,64}$/u
@@ -45,7 +43,7 @@ interface LarkRoute {
   enabled: boolean
   profile?: string
   agentId: string
-  sourceReply?: true
+  sourceReply?: boolean
   scope: ChatScope
   allowedChatIds?: string
   allowedSenderIds?: string
@@ -87,6 +85,7 @@ interface LarkStatus {
     lastEventAt?: string
   }
   conversationReplies?: true
+  larkConversationDefaults?: true
   sourceReplySupport?: boolean
   triggerSupport: boolean
   agents: AgentTarget[]
@@ -107,7 +106,7 @@ interface RouteDraft {
   profile: string
   customProfile: string
   agentId: string
-  sourceReply?: true
+  sourceReply?: boolean
   scope: ChatScope
   allowedChatIds: string
   allowedSenderIds: string
@@ -125,8 +124,8 @@ const SERVICE_STATES: Record<ServiceState, { label: string; tone: Tone }> = {
 }
 
 const BRIDGE_STATES: Record<string, string> = {
-  standby: '待机中，开启总开关后自动建立事件长连接',
-  idle: '总开关已开，等待至少一条启用路由',
+  standby: '已暂停接收飞书消息',
+  idle: '等待机器人连接到 Agent',
   connecting: '正在建立飞书 / Lark 长连接…',
   listening: '长连接已就绪，正在实时监听消息',
   partial: '部分账号正在监听，另有账号待登录或重连',
@@ -165,6 +164,7 @@ const PREVIEW_STATUS: LarkStatus = {
       enabled: true,
       profile: 'feishu-chief',
       agentId: 'agt_preview_chief',
+      sourceReply: true,
       scope: 'p2p',
     },
     {
@@ -173,6 +173,7 @@ const PREVIEW_STATUS: LarkStatus = {
       enabled: true,
       profile: 'lark-ci',
       agentId: 'agt_preview_ci',
+      sourceReply: true,
       scope: 'mentions',
       allowedChatIds: 'oc_demo_ci_alerts',
     },
@@ -191,6 +192,7 @@ const PREVIEW_STATUS: LarkStatus = {
   triggerSupport: true,
   sourceReplySupport: true,
   conversationReplies: true,
+  larkConversationDefaults: true,
   agents: [
     {
       id: 'agt_preview_chief',
@@ -1017,14 +1019,6 @@ function agentBlockHint(agent: AgentTarget | undefined): string | undefined {
   return undefined
 }
 
-function Chevron() {
-  return (
-    <svg className="lk-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  )
-}
-
 function CommandBox({ command, ui }: { command: string; ui: PageProps['ui'] }) {
   const codeRef = useRef<HTMLElement>(null)
   const [copied, setCopied] = useState<'idle' | 'copied' | 'selected'>('idle')
@@ -1142,8 +1136,6 @@ function Settings({ latch, ui }: PageProps) {
   const [error, setError] = useState('')
   const [testNotice, setTestNotice] = useState('')
   const [elsewhere, setElsewhere] = useState(() => !preview && hostInfo.local === false)
-  const [showSetup, setShowSetup] = useState<boolean>()
-  const [manualStep, setManualStep] = useState<number | null>(null)
   const [draft, setDraft] = useState<RouteDraft | null>(null)
   const [draftAdvanced, setDraftAdvanced] = useState(false)
   const [draftError, setDraftError] = useState('')
@@ -1190,15 +1182,17 @@ function Settings({ latch, ui }: PageProps) {
   }, [starting])
 
   async function savePatch(values: Record<string, string | number | boolean | null>) {
-    if (!settings || preview) return
+    if (!settings || preview) return false
     setSaving(true)
     try {
       const next = await latch.plugin.settings.set(values, settings.revision)
       setSettings(next)
       setError('')
       await refresh(false)
+      return true
     } catch (cause) {
       setError(failure(cause))
+      return false
     } finally {
       setSaving(false)
     }
@@ -1216,7 +1210,7 @@ function Settings({ latch, ui }: PageProps) {
       ...(route.profile ? { profile: route.profile } : {}),
       agentId: route.agentId,
       scope: route.scope,
-      ...(route.sourceReply ? { sourceReply: true as const } : {}),
+      ...(typeof route.sourceReply === 'boolean' ? { sourceReply: route.sourceReply } : {}),
       ...(route.allowedChatIds ? { allowedChatIds: route.allowedChatIds } : {}),
       ...(route.allowedSenderIds ? { allowedSenderIds: route.allowedSenderIds } : {}),
     }))
@@ -1225,14 +1219,13 @@ function Settings({ latch, ui }: PageProps) {
       setDraftError('路由配置体积超出上限（4 KB），请精简规则数量或白名单。')
       return false
     }
-    await savePatch({
+    return savePatch({
       routesJson: json,
       targetAgentId: null,
       allowedChatIds: null,
       allowedSenderIds: null,
       profile: null,
     })
-    return true
   }
 
   function runGestureAction(action: Promise<unknown>) {
@@ -1306,31 +1299,11 @@ function Settings({ latch, ui }: PageProps) {
   const workerByKey = new Map((status.bridge?.profiles ?? []).map(item => [item.profile ?? '', item]))
   const profileByName = new Map(profiles.map(item => [item.name, item]))
 
-  const readyAccounts = profiles.length > 0 ? profiles.filter(p => p.botReady === true) : status.cli.botReady ? [{ name: '默认档案', active: true, botReady: true }] : []
-  const enabledRoutes = routes.filter(route => route.enabled)
-  const validEnabledRoutes = enabledRoutes.filter(route => {
-    const agent = agentsById.get(route.agentId)
-    return Boolean(agent && agent.available && agent.canTrigger && (!route.sourceReply || status?.sourceReplySupport))
-  })
-  const uniqueActiveProfiles = new Set(validEnabledRoutes.map(route => route.profile ?? ''))
-  const uniqueActiveAgents = new Set(validEnabledRoutes.map(route => route.agentId))
-
-  const step1Done = status.cli.installed
+  const eligibleAgents = status.agents.filter(agent => agent.available && agent.canTrigger)
+  const readyProfiles = profiles.filter(profile => accountReadiness(profile).tone === 'ok')
+  const readyAccount = readyProfiles.length > 0 || (profiles.length === 0 && accountReadiness(status.cli).tone === 'ok')
+  const quickConnect = routes.length === 0 && readyAccount && readyProfiles.length <= 1 && eligibleAgents.length === 1
   const recentTopic = status.lastTrigger?.ok ? status.lastTrigger.sessionId : undefined
-  const step2Done = step1Done && (status.cli.botReady === true || profiles.some(p => p.botReady === true))
-  const step3Done = validEnabledRoutes.length > 0
-  const bridgeListening = status.bridge?.state === 'listening' || status.bridge?.state === 'partial'
-  const step4Done = step2Done && step3Done && inboundEnabled && (bridgeListening || service?.state === 'running')
-  const completedCount = [step1Done, step2Done, step3Done, step4Done].filter(Boolean).length
-  const allReady = completedCount === 4
-  const partialWarning = allReady && status.bridge?.state === 'partial'
-  const activeStep = !step1Done ? 1 : !step2Done ? 2 : !step3Done ? 3 : !step4Done ? 4 : 0
-  const expandedStep = manualStep ?? (activeStep || 4)
-  const wizardOpen = showSetup ?? !allReady
-
-  const toggleStep = (n: number) => setManualStep(current => ((current ?? activeStep) === n ? 0 : n))
-  const stepState = (n: number, done: boolean): 'done' | 'active' | 'pending' => (done ? 'done' : activeStep === n ? 'active' : 'pending')
-
   const serviceBadge = service ? SERVICE_STATES[service.state] : undefined
   const bridgeState = status.bridge ? BRIDGE_STATES[status.bridge.state] ?? status.bridge.state : service?.error ?? '等待启动'
   const pendingEvents = status.bridge ? status.bridge.queued + status.bridge.leased : 0
@@ -1341,31 +1314,15 @@ function Settings({ latch, ui }: PageProps) {
     ...(dropped ? [`本次运行中队列已满导致 ${dropped} 次入队失败，请在飞书原会话核对`] : []),
   ].join(' · ')
 
-  const listeningWorkers = (status.bridge?.profiles ?? []).filter(w => w.state === 'listening').length
-  const totalWorkers = status.bridge?.profiles.length ?? 0
-
-  function openNewRoute(defaultAgentId?: string) {
-    const knownNames = new Set(profiles.map(p => p.name))
-    const unusedProfile = profiles.find(p => p.botReady && !routes.some(r => r.profile === p.name))?.name
-    const chosenProfile = unusedProfile ?? profiles[0]?.name ?? ''
-    const firstValidAgent =
-      defaultAgentId
-      ?? status?.agents.find(a => a.available && a.canTrigger && !routes.some(r => r.agentId === a.id))?.id
-      ?? status?.agents.find(a => a.available && a.canTrigger)?.id
-      ?? status?.agents[0]?.id
-      ?? ''
+  function openNewRoute() {
+    const chosen = readyProfiles.find(profile => !routes.some(route => route.profile === profile.name))
     setDraftError('')
     setDraftAdvanced(false)
     setDraft({
-      name: '',
-      profile: chosenProfile && knownNames.has(chosenProfile) ? chosenProfile : '',
-      customProfile: '',
-      agentId: firstValidAgent,
-      scope: 'p2p',
-      ...(status?.sourceReplySupport ? { sourceReply: true as const } : {}),
-      allowedChatIds: '',
-      allowedSenderIds: '',
-      enabled: true,
+      name: '', profile: chosen?.name ?? profiles.find(item => item.active)?.name ?? '', customProfile: '',
+      agentId: eligibleAgents.length === 1 ? eligibleAgents[0]!.id : '',
+      scope: 'mentions', ...(status?.sourceReplySupport ? { sourceReply: true } : {}),
+      allowedChatIds: '', allowedSenderIds: '', enabled: true,
     })
   }
 
@@ -1373,7 +1330,7 @@ function Settings({ latch, ui }: PageProps) {
     const knownNames = new Set(profiles.map(p => p.name))
     const isKnown = Boolean(route.profile && knownNames.has(route.profile))
     setDraftError('')
-    setDraftAdvanced(Boolean(route.name || route.allowedChatIds || route.allowedSenderIds))
+    setDraftAdvanced(Boolean(route.name || route.sourceReply === false || route.allowedChatIds || route.allowedSenderIds))
     setDraft({
       id: route.id,
       name: route.name ?? '',
@@ -1381,7 +1338,7 @@ function Settings({ latch, ui }: PageProps) {
       customProfile: !isKnown && route.profile ? route.profile : '',
       agentId: route.agentId,
       scope: route.scope,
-      ...(route.sourceReply ? { sourceReply: true as const } : {}),
+      sourceReply: route.sourceReply === true,
       allowedChatIds: route.allowedChatIds ?? '',
       allowedSenderIds: route.allowedSenderIds ?? '',
       enabled: route.enabled,
@@ -1391,8 +1348,8 @@ function Settings({ latch, ui }: PageProps) {
   async function saveDraft() {
     if (!draft) return
     setDraftError('')
-    if (!draft.agentId) {
-      setDraftError('请选择一个目标个人 Agent。')
+    if (!agentsById.get(draft.agentId)?.canTrigger || !agentsById.get(draft.agentId)?.available) {
+      setDraftError('请选择可以接收消息的 Agent。')
       return
     }
     const chosenProfile = draft.profile === '__custom__' ? draft.customProfile.trim() : draft.profile.trim()
@@ -1419,7 +1376,7 @@ function Settings({ latch, ui }: PageProps) {
       ...(chosenProfile ? { profile: chosenProfile } : {}),
       agentId: draft.agentId,
       scope: draft.scope,
-      ...(draft.sourceReply ? { sourceReply: true as const } : {}),
+      ...(typeof draft.sourceReply === 'boolean' ? { sourceReply: draft.sourceReply } : {}),
       ...(chatTokens.length > 0 ? { allowedChatIds: [...new Set(chatTokens)].join(', ') } : {}),
       ...(senderTokens.length > 0 ? { allowedSenderIds: [...new Set(senderTokens)].join(', ') } : {}),
     }
@@ -1436,7 +1393,7 @@ function Settings({ latch, ui }: PageProps) {
     if (!agent) return <ui.Badge tone="warn">Agent 不存在</ui.Badge>
     if (!agent.available) return <ui.Badge tone="warn">不可用</ui.Badge>
     if (!agent.canTrigger) return <ui.Badge tone="warn">不可触发</ui.Badge>
-    if (!inboundEnabled) return <ui.Badge tone="neutral">待开启总开关</ui.Badge>
+    if (!inboundEnabled) return <ui.Badge tone="neutral">接收已暂停</ui.Badge>
     const worker = workerByKey.get(route.profile ?? '')
     if (worker) {
       const badge = WORKER_BADGES[worker.state]
@@ -1450,12 +1407,9 @@ function Settings({ latch, ui }: PageProps) {
   function renderRouteEditor() {
     if (!draft) return null
     return (
-      <div className="lk-editor" aria-label={draft.id ? '编辑路由规则' : '新建路由规则'}>
+      <div className="lk-editor" aria-label={draft.id ? '编辑连接' : '连接机器人'}>
         <div className="lk-editor-head">
-          <h4 className="lk-editor-title">{draft.id ? '编辑路由规则' : '添加账号 → Agent 路由'}</h4>
-          <ui.Button size="xs" variant="ghost" onClick={() => setDraft(null)}>
-            取消
-          </ui.Button>
+          <h4 className="lk-editor-title">{draft.id ? '编辑连接' : '连接机器人'}</h4>
         </div>
 
         <div className="lk-field-group">
@@ -1465,6 +1419,7 @@ function Settings({ latch, ui }: PageProps) {
               type="button"
               className="lk-chip"
               data-selected={draft.profile === '' ? 'true' : undefined}
+              aria-pressed={draft.profile === ''}
               disabled={preview || saving}
               onClick={() => setDraft(cur => (cur ? { ...cur, profile: '', customProfile: '' } : cur))}
             >
@@ -1479,6 +1434,7 @@ function Settings({ latch, ui }: PageProps) {
                   type="button"
                   className="lk-chip"
                   title={item.name}
+                  aria-pressed={draft.profile === item.name}
                   data-selected={draft.profile === item.name ? 'true' : undefined}
                   disabled={preview || saving}
                   onClick={() => setDraft(cur => (cur ? { ...cur, profile: item.name, customProfile: '' } : cur))}
@@ -1492,6 +1448,7 @@ function Settings({ latch, ui }: PageProps) {
             <button
               type="button"
               className="lk-chip"
+              aria-pressed={draft.profile === '__custom__'}
               data-selected={draft.profile === '__custom__' ? 'true' : undefined}
               disabled={preview || saving}
               onClick={() => setDraft(cur => (cur ? { ...cur, profile: '__custom__' } : cur))}
@@ -1521,8 +1478,9 @@ function Settings({ latch, ui }: PageProps) {
                     key={agent.id}
                     type="button"
                     className="lk-chip"
+                    aria-pressed={draft.agentId === agent.id}
                     data-selected={draft.agentId === agent.id ? 'true' : undefined}
-                    disabled={preview || saving}
+                    disabled={preview || saving || !ok}
                     onClick={() => setDraft(cur => (cur ? { ...cur, agentId: agent.id } : cur))}
                   >
                     <span className="lk-chip-name">{agent.name}</span>
@@ -1536,40 +1494,6 @@ function Settings({ latch, ui }: PageProps) {
           )}
         </div>
 
-        <div className="lk-field-group">
-          <span className="lk-field-label">监听范围</span>
-          <ui.Segmented
-            label="消息范围"
-            value={draft.scope}
-            disabled={preview || saving}
-            options={[
-              { value: 'p2p', label: '仅私聊' },
-              { value: 'mentions', label: '私聊与 @' },
-              { value: 'all', label: '全部消息' },
-            ]}
-            onChange={value => setDraft(cur => (cur ? { ...cur, scope: value as ChatScope } : cur))}
-          />
-        </div>
-
-        <div className="lk-field-group">
-          <div className="lk-inline-row">
-            <span className="lk-field-label">通过 Latch 回复原消息</span>
-            <ui.Switch
-              label="通过 Latch 回复原消息"
-              checked={draft.sourceReply === true}
-              disabled={preview || saving || (!draft.sourceReply && !status?.sourceReplySupport)}
-              onChange={checked => setDraft(cur => (cur ? { ...cur, sourceReply: checked ? true : undefined } : cur))}
-            />
-          </div>
-          <span className="lk-step-desc">
-            {status?.conversationReplies
-              ? '默认先审后发。收到私聊或群内 @ 后，可在回复详情里为该对话开启直接回复。'
-              : status?.sourceReplySupport
-              ? '在话题中审阅完整草稿，用接收消息的机器人回复这条消息。'
-              : '更新 Latch Host 后可使用原消息回复。'}
-          </span>
-        </div>
-
         <div className="lk-fold">
           <button
             type="button"
@@ -1577,11 +1501,33 @@ function Settings({ latch, ui }: PageProps) {
             aria-expanded={draftAdvanced}
             onClick={() => setDraftAdvanced(open => !open)}
           >
-            <span>高级选项（备注、群聊与发送者白名单）</span>
+            <span>接收范围与更多设置</span>
             <span>{draftAdvanced ? '收起' : '展开'}</span>
           </button>
           {draftAdvanced ? (
             <div className="lk-fold-body">
+              <div className="lk-field-group">
+                <span className="lk-field-label">监听范围</span>
+                <ui.Segmented
+                  label="消息范围"
+                  value={draft.scope}
+                  disabled={preview || saving}
+                  options={[
+                    { value: 'p2p', label: '仅私聊' },
+                    { value: 'mentions', label: '私聊与 @' },
+                    { value: 'all', label: '全部消息' },
+                  ]}
+                  onChange={value => setDraft(cur => (cur ? { ...cur, scope: value as ChatScope } : cur))}
+                />
+              </div>
+
+              {status?.sourceReplySupport && (
+                <div className="lk-inline-row">
+                  <span>仅接收来信</span>
+                  <ui.Switch label="仅接收来信" checked={draft.sourceReply === false} disabled={preview || saving}
+                    onChange={checked => setDraft(cur => cur ? { ...cur, sourceReply: !checked } : cur)} />
+                </div>
+              )}
               <ui.TextField
                 label="规则备注（可选）"
                 value={draft.name}
@@ -1611,13 +1557,12 @@ function Settings({ latch, ui }: PageProps) {
         {draftError ? <ui.Notice tone="error">{draftError}</ui.Notice> : null}
 
         <div className="lk-inline-row">
-
           <div className="lk-actions">
             <ui.Button size="sm" variant="ghost" disabled={saving} onClick={() => setDraft(null)}>
               取消
             </ui.Button>
             <ui.Button size="sm" variant="primary" disabled={preview || saving} loading={saving} onClick={() => void saveDraft()}>
-              保存路由
+              {draft.id ? '保存连接' : '连接机器人'}
             </ui.Button>
           </div>
         </div>
@@ -1636,14 +1581,12 @@ function Settings({ latch, ui }: PageProps) {
       const blockReason = route.enabled ? agentBlockHint(agent) : undefined
       const worker = workerByKey.get(route.profile ?? '')
       const workerState = worker?.state
-      let replyStatus = '已选接收，原消息回复未启用'
+      let replyStatus = '仅接收来信'
       if (route.sourceReply) {
         if (!status?.sourceReplySupport) replyStatus = '需更新 Host 才能投递'
         else if (workerState === 'login-required' || (workerState === 'listening' && worker?.replyReady === false)) replyStatus = '需核实机器人身份'
-        else if (workerState === 'listening' && worker?.replyReady && route.enabled && !blockReason) replyStatus = status.conversationReplies ? '按会话设置回复原消息' : '可审批后回复原消息'
-        else replyStatus = '已选原消息回复，待就绪'
-      } else if (agent?.harnessId === 'standard') {
-        replyStatus = '按内置 Harness 的工具设置回复'
+        else if (workerState === 'listening' && worker?.replyReady && route.enabled && !blockReason) replyStatus = status.larkConversationDefaults ? '可直接对话' : '在 Latch 审阅回复'
+        else replyStatus = '等待连接'
       }
       return (
         <div key={route.id} className="lk-route" data-disabled={!route.enabled ? 'true' : undefined}>
@@ -1666,7 +1609,7 @@ function Settings({ latch, ui }: PageProps) {
               {renderRouteBadge(route)}
             </div>
             <ui.Switch
-              label={`启用路由 ${route.name || parts.title}`}
+              label={`启用连接 ${route.name || parts.title}`}
               checked={route.enabled}
               disabled={preview || saving}
               onChange={checked =>
@@ -1683,7 +1626,7 @@ function Settings({ latch, ui }: PageProps) {
               <span>{replyStatus}</span>
               {chatCount > 0 ? <span className="lk-tag">限定 {chatCount} 个会话</span> : null}
               {senderCount > 0 ? <span className="lk-tag">限定 {senderCount} 位成员</span> : null}
-              {route.scope !== 'p2p' && chatCount === 0 && senderCount === 0 ? (
+              {route.scope === 'all' && chatCount === 0 && senderCount === 0 ? (
                 <ui.Badge tone="warn">群聊建议设白名单</ui.Badge>
               ) : null}
             </div>
@@ -1757,424 +1700,90 @@ function Settings({ latch, ui }: PageProps) {
     })
   }
 
+  const connectionLabel = !inboundEnabled ? '已暂停' : status.bridge?.state === 'listening' ? '已连接'
+    : status.bridge?.state === 'partial' ? '部分已连接' : routes.length ? '等待连接' : '尚未连接'
+  const selectedProfile = readyProfiles[0]
+  const selectedAgent = eligibleAgents[0]
   return (
     <div className="lk-root">
       <style>{STYLES}</style>
-
-      {preview ? (
-        <ui.Notice tone="neutral" title="插件预览模式">
-          当前展示多账号 × 多 Agent 路由示意，不会读取或连接本机 lark-cli。应用插件后即可接入真实机器人。
-        </ui.Notice>
-      ) : null}
-
-      <header className="lk-header" aria-label="飞书 / Lark 接入概览">
+      {preview && <ui.Notice tone="neutral" title="插件预览">正在展示示例连接。</ui.Notice>}
+      <header className="lk-header" aria-label="飞书对话">
         <div className="lk-header-top">
-          <div className="lk-header-lead">
-            <div className="lk-title-row">
-              <h2 className="lk-title">飞书 / Lark 接入</h2>
-              <ui.Status tone={partialWarning ? 'warn' : allReady ? 'ok' : completedCount >= 2 ? 'warn' : 'neutral'}>
-                {partialWarning
-                  ? `部分待登录 · ${listeningWorkers}/${totalWorkers}`
-                  : allReady
-                    ? `已就绪 · ${validEnabledRoutes.length} 条监听中`
-                    : `配置进度 ${completedCount} / 4`}
-              </ui.Status>
-            </div>
-            <p className="lk-subtitle">
-              {allReady
-                ? `已接通 ${uniqueActiveProfiles.size} 个账号 → ${uniqueActiveAgents.size} 位个人 Agent，外部消息落入独立话题。`
-                : '经官方开源 lark-cli 直连长连接，支持多机器人同时接入多位个人 Agent，无需公网 Webhook。'}
-            </p>
+          <div className="lk-title-row">
+            <h2 className="lk-title">飞书对话</h2>
+            <ui.Status tone={connectionLabel === '已连接' ? 'ok' : 'neutral'}>{connectionLabel}</ui.Status>
           </div>
           <div className="lk-actions">
-            {allReady ? (
-              <ui.Button size="sm" variant="outline" onClick={() => setShowSetup(open => !(open ?? false))}>
-                {wizardOpen ? '收起向导' : '查看向导'}
-              </ui.Button>
-            ) : null}
-            <ui.Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh(true)}>
-              刷新
-            </ui.Button>
+            {recentTopic && !preview && <ui.Button size="sm" variant="outline" onClick={() => openTopic(recentTopic)}>查看最近对话</ui.Button>}
+            <ui.Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh(true)}>刷新</ui.Button>
           </div>
         </div>
-
-        {wizardOpen ? (
-          <>
-            <div className="lk-progress" aria-hidden="true">
-              {[step1Done, step2Done, step3Done, step4Done].map((done, index) => (
-                <span
-                  key={index}
-                  className="lk-progress-seg"
-                  data-done={done ? 'true' : undefined}
-                  data-active={!done && activeStep === index + 1 ? 'true' : undefined}
-                />
-              ))}
-            </div>
-            <ul className="lk-facts" aria-label="安全与工作方式">
-              <li>官方 @larksuite/cli</li>
-              <li>多账号 × 多 Agent</li>
-              <li>消息仅入独立话题</li>
-              <li>外发默认逐次审批</li>
-            </ul>
-          </>
-        ) : null}
       </header>
 
-      {allReady && !wizardOpen ? (
-        <>
-          <div className="lk-metrics" aria-label="运行状态统计">
-            <div className="lk-metric">
-              <span className="lk-metric-label">监听账号</span>
-              <span className="lk-metric-val">
-                {totalWorkers > 0 ? `${listeningWorkers} / ${totalWorkers} 在线` : `${uniqueActiveProfiles.size} 个账号`}
-              </span>
-            </div>
-            <div className="lk-metric">
-              <span className="lk-metric-label">启用路由</span>
-              <span className="lk-metric-val">
-                {validEnabledRoutes.length} / {routes.length} 条
-              </span>
-            </div>
-            <div className="lk-metric">
-              <span className="lk-metric-label">收到 / 已转交</span>
-              <span className="lk-metric-val">
-                {status.bridge ? `${status.bridge.received} / ${status.bridge.acked}` : '0 / 0'}
-              </span>
-            </div>
+      {!status.cli.installed ? (
+        <section className="lk-section">
+          <h3 className="lk-section-title">在运行 Latch 的电脑上安装飞书 CLI</h3>
+          <CommandBox command={INSTALL_CMD} ui={ui} />
+        </section>
+      ) : !readyAccount ? (
+        <section className="lk-section">
+          <h3 className="lk-section-title">连接飞书机器人</h3>
+          {profiles.length > 0 && <div className="lk-well">{renderAccountItems()}</div>}
+          <p className="lk-section-desc">新建机器人时，在执行电脑运行下方命令并扫码。已有机器人可以直接登录，完成后点刷新。</p>
+          <CommandBox command={QUICK_CREATE_CMD} ui={ui} />
+          <ui.Button size="sm" variant="outline" disabled={preview || elsewhere || !hostInfo.canRun}
+            onClick={() => runGestureAction(latch.plugin.login({ service: SERVICE }))}>登录已有机器人</ui.Button>
+        </section>
+      ) : null}
+
+      {(routes.length > 0 || readyAccount) && (
+        <section className="lk-section" aria-label="机器人与 Agent">
+          <div className="lk-section-head">
+            <h3 className="lk-section-title">机器人与 Agent</h3>
+            {!draft && routes.length > 0 && <ui.Button size="sm" variant="outline"
+              disabled={preview || saving || routes.length >= MAX_ROUTES} onClick={openNewRoute}>添加连接</ui.Button>}
           </div>
-
-          <section className="lk-section" aria-label="路由规则">
-            <div className="lk-section-head">
-              <h3 className="lk-section-title">路由规则</h3>
-              <div className="lk-actions">
-                <ui.Button
-                  size="sm"
-                  variant="primary"
-                  disabled={preview || saving || routes.length >= MAX_ROUTES}
-                  onClick={() => openNewRoute()}
-                >
-                  + 添加路由
-                </ui.Button>
-                <ui.Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!service || elsewhere || preview}
-                  onClick={() => runGestureAction(latch.plugin.services.restart(SERVICE))}
-                >
-                  重启桥接
-                </ui.Button>
-              </div>
-            </div>
-            <p className="lk-section-desc">{bridgeSummary}</p>
-            {draft ? renderRouteEditor() : null}
-            <div className="lk-well">
-              {renderRouteItems()}
-              <div className="lk-row-item">
-                <div className="lk-row-main">
-                  <span className="lk-row-title">接收消息总开关</span>
-                  <span className="lk-row-sub">
-                    {status.lastTrigger ? `最近触发：${status.lastTrigger.message}` : '关闭后将暂停所有账号的事件长连接'}
-                  </span>
-                </div>
-                {recentTopic && !preview && (
-                  <ui.Button size="sm" variant="ghost" onClick={() => openTopic(recentTopic)}>查看话题</ui.Button>
-                )}
-                <ui.Switch
-                  label="接收消息总开关"
-                  checked={inboundEnabled}
-                  disabled={preview || saving}
-                  onChange={checked => void savePatch({ inboundEnabled: checked })}
-                />
-              </div>
-            </div>
-          </section>
-
-          <section className="lk-section" aria-label="已连接账号">
-            <div className="lk-section-head">
-              <h3 className="lk-section-title">已检测到的账号（{profiles.length || 1}）</h3>
-            </div>
-            <div className="lk-well">
-              {renderAccountItems()}
-              <MultiAccountGuide ui={ui} inWell />
-            </div>
-          </section>
-        </>
-      ) : null}
-
-      {wizardOpen ? (
-        <div className="lk-well">
-          <ol className="lk-well-list" aria-label="接入引导步骤">
-            {/* Step 1: Install official lark-cli */}
-            <li className="lk-step" data-state={stepState(1, step1Done)} data-open={expandedStep === 1 ? 'true' : undefined}>
-              <button type="button" className="lk-step-head" aria-expanded={expandedStep === 1} onClick={() => toggleStep(1)}>
-                <div className="lk-step-lead">
-                  <span className="lk-step-num">{step1Done ? '✓' : '1'}</span>
-                  <div className="lk-step-text">
-                    <h3 className="lk-step-title">安装官方 lark-cli</h3>
-                    <p className="lk-step-desc">
-                      {step1Done
-                        ? `已就绪${status.cli.version ? `（${status.cli.version}）` : ''}，支持飞书与 Lark 多账号并发。`
-                        : '在终端安装官方开源命令行 @larksuite/cli。'}
-                    </p>
+          {routes.length > 0 && <div className="lk-well">{renderRouteItems()}</div>}
+          {draft ? renderRouteEditor() : routes.length === 0 && (
+            eligibleAgents.length === 0
+              ? <p className="lk-section-desc">请在「我的 Agent」创建一位能接收外部消息的 Agent。</p>
+              : quickConnect && selectedAgent ? (
+                <div className="lk-row-item">
+                  <div className="lk-row-main">
+                    <span className="lk-row-title">{formatAccountParts(selectedProfile, selectedProfile?.name, false).title} → {selectedAgent.name}</span>
+                    <span className="lk-row-sub">接收私聊和群里明确 @ 机器人的消息。</span>
                   </div>
+                  <ui.Button size="sm" variant="primary" loading={saving} disabled={preview || saving}
+                    onClick={() => void persistRoutes([{id: nextRouteId(routes), enabled: true, agentId: selectedAgent.id,
+                      ...(selectedProfile ? {profile: selectedProfile.name} : {}), scope: 'mentions',
+                      ...(status.sourceReplySupport ? {sourceReply: true} : {})}])}>连接</ui.Button>
                 </div>
-                <span className="lk-step-end">
-                  <ui.Status tone={step1Done ? 'ok' : 'warn'}>{step1Done ? '已安装' : '未安装'}</ui.Status>
-                  <Chevron />
-                </span>
-              </button>
-              {expandedStep === 1 ? (
-                <div className="lk-step-body">
-                  <CommandBox command={INSTALL_CMD} ui={ui} />
-                  <div className="lk-inline-row">
-                    <span className="lk-step-desc">
-                      {step1Done ? '已在本机检测到命令，可继续下一步。' : '安装完成后点击右侧「重新检测」。'}
-                    </span>
-                    <ui.Button size="sm" variant={step1Done ? 'outline' : 'primary'} loading={busy} onClick={() => void refresh(true)}>
-                      重新检测
-                    </ui.Button>
-                  </div>
-                </div>
-              ) : null}
-            </li>
-
-            {/* Step 2: Accounts / profiles & event subscription */}
-            <li className="lk-step" data-state={stepState(2, step2Done)} data-open={expandedStep === 2 ? 'true' : undefined}>
-              <button type="button" className="lk-step-head" aria-expanded={expandedStep === 2} onClick={() => toggleStep(2)}>
-                <div className="lk-step-lead">
-                  <span className="lk-step-num">{step2Done ? '✓' : '2'}</span>
-                  <div className="lk-step-text">
-                    <h3 className="lk-step-title">登录机器人账号</h3>
-                    <p className="lk-step-desc">
-                      {step2Done
-                        ? `已有 ${readyAccounts.length} 个机器人账号就绪${multiProfile ? `（共 ${profiles.length} 个档案）` : ''}。`
-                        : '扫码新建专属机器人，或登录现有飞书 / Lark 应用并开启长连接。'}
-                    </p>
-                  </div>
-                </div>
-                <span className="lk-step-end">
-                  <ui.Status tone={step2Done ? 'ok' : step1Done ? 'warn' : 'neutral'}>
-                    {step2Done ? `${readyAccounts.length} 个就绪` : step1Done ? '待登录' : '待前一步'}
-                  </ui.Status>
-                  <Chevron />
-                </span>
-              </button>
-              {expandedStep === 2 ? (
-                <div className="lk-step-body">
-                  {step1Done ? <div className="lk-rows">{renderAccountItems()}</div> : null}
-                  <ol className="lk-checklist">
-                    <li>
-                      <strong>一步建号（推荐）：</strong>运行下方 <code>config init --new</code>，扫码即可创建机器人并自动配好 <code>{EVENT_KEY}</code> 长连接。
-                    </li>
-                    <li>
-                      如已有机器人，可点下方「打开登录」或运行 <code>{LOGIN_CMD}</code> 完成授权。
-                    </li>
-                  </ol>
-                  <CommandBox command={QUICK_CREATE_CMD} ui={ui} />
-                  <div className="lk-inline-row">
-                    <span className="lk-step-desc">
-                      {elsewhere ? '请在运行 Latch 的 Mac 终端完成登录，再点刷新。' : '授权完成后点刷新即可识别全部档案。'}
-                    </span>
-                    <div className="lk-actions">
-                      <ui.Button
-                        size="sm"
-                        variant={step2Done ? 'outline' : 'primary'}
-                        disabled={preview || !step1Done || elsewhere || !hostInfo.canRun}
-                        onClick={() => runGestureAction(latch.plugin.login({ service: SERVICE }))}
-                      >
-                        {step2Done ? '重新登录' : '打开登录'}
-                      </ui.Button>
-                      <ui.Button size="sm" variant="ghost" loading={busy} onClick={() => void refresh(true)}>
-                        刷新状态
-                      </ui.Button>
-                    </div>
-                  </div>
-                  <MultiAccountGuide ui={ui} defaultOpen={multiProfile} />
-                </div>
-              ) : null}
-            </li>
-
-            {/* Step 3: Multi-account × Multi-agent routing rules */}
-            <li className="lk-step" data-state={stepState(3, step3Done)} data-open={expandedStep === 3 ? 'true' : undefined}>
-              <button type="button" className="lk-step-head" aria-expanded={expandedStep === 3} onClick={() => toggleStep(3)}>
-                <div className="lk-step-lead">
-                  <span className="lk-step-num">{step3Done ? '✓' : '3'}</span>
-                  <div className="lk-step-text">
-                    <h3 className="lk-step-title">绑定个人 Agent 路由</h3>
-                    <p className="lk-step-desc">
-                      {step3Done
-                        ? `已配置 ${routes.length} 条路由（${validEnabledRoutes.length} 条生效），消息落入独立话题。`
-                        : '把飞书机器人或指定群聊绑定给对应个人 Agent，不打扰主对话。'}
-                    </p>
-                  </div>
-                </div>
-                <span className="lk-step-end">
-                  <ui.Status tone={step3Done ? 'ok' : 'warn'}>{step3Done ? `${validEnabledRoutes.length} 条已就绪` : '未配置'}</ui.Status>
-                  <Chevron />
-                </span>
-              </button>
-              {expandedStep === 3 ? (
-                <div className="lk-step-body">
-                  {status.agents.length === 0 ? (
-                    <ui.Empty
-                      title="还没有个人 Agent"
-                      description="请先到侧栏「我的 Agent」用模板创建一个（如「研发统筹」），再点右侧刷新。"
-                      action={
-                        <ui.Button size="sm" variant="outline" loading={busy} onClick={() => void refresh(false)}>
-                          刷新列表
-                        </ui.Button>
-                      }
-                    />
-                  ) : routes.length === 0 && !draft ? (
-                    <>
-                      <div className="lk-subhead">
-                        <span className="lk-step-desc">选一位个人 Agent 快速建联，或自定义群聊与多账号规则</span>
-                        <ui.Button size="xs" variant="outline" disabled={preview || saving} onClick={() => openNewRoute()}>
-                          + 自定义路由
-                        </ui.Button>
-                      </div>
-                      <div className="lk-rows">
-                        {status.agents.map(agent => {
-                          const ok = agent.available && agent.canTrigger
-                          const hint = agentBlockHint(agent)
-                          return (
-                            <div key={agent.id} className="lk-row-item">
-                              <div className="lk-row-main">
-                                <div className="lk-row-title-line">
-                                  <span className="lk-row-title">{agent.name}</span>
-                                  {!ok ? <ui.Badge tone="warn">受限</ui.Badge> : null}
-                                </div>
-                                <span className={hint ? 'lk-row-warn' : 'lk-row-sub'}>
-                                  {hint ?? (agent.description || '可直接接收外部消息')}
-                                </span>
-                              </div>
-                              <ui.Button
-                                size="sm"
-                                variant={ok ? 'primary' : 'outline'}
-                                disabled={preview || saving}
-                                onClick={() =>
-                                  void persistRoutes([
-                                    {
-                                      id: 'r1',
-                                      enabled: true,
-                                      ...(profiles[0]?.name ? { profile: profiles[0].name } : {}),
-                                      agentId: agent.id,
-                                      scope: 'p2p',
-                                    },
-                                  ])
-                                }
-                              >
-                                绑定
-                              </ui.Button>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      {renderRouteEditor()}
-                      {routes.length > 0 ? <div className="lk-rows">{renderRouteItems()}</div> : null}
-                      {!draft ? (
-                        <div className="lk-subhead">
-                          <span className="lk-step-desc">
-                            支持多账号一对一，或按群聊白名单分流给不同 Agent（最多 {MAX_ROUTES} 条）
-                          </span>
-                          <ui.Button
-                            size="sm"
-                            variant="outline"
-                            disabled={preview || saving || routes.length >= MAX_ROUTES}
-                            onClick={() => openNewRoute()}
-                          >
-                            + 添加路由
-                          </ui.Button>
-                        </div>
-                      ) : null}
-                    </>
-                  )}
-                </div>
-              ) : null}
-            </li>
-
-            {/* Step 4: Master toggle + live verification */}
-            <li className="lk-step" data-state={stepState(4, step4Done)} data-open={expandedStep === 4 ? 'true' : undefined}>
-              <button type="button" className="lk-step-head" aria-expanded={expandedStep === 4} onClick={() => toggleStep(4)}>
-                <div className="lk-step-lead">
-                  <span className="lk-step-num">{step4Done ? '✓' : '4'}</span>
-                  <div className="lk-step-text">
-                    <h3 className="lk-step-title">开启消息接收并自测</h3>
-                    <p className="lk-step-desc">
-                      {step4Done ? bridgeSummary : '打开总开关建立事件长连接，再发一条本地测试消息验证链路。'}
-                    </p>
-                  </div>
-                </div>
-                <span className="lk-step-end">
-                  {partialWarning ? (
-                    <ui.Status tone="warn">部分待登录</ui.Status>
-                  ) : step4Done ? (
-                    <ui.Status tone="ok">监听中</ui.Status>
-                  ) : !inboundEnabled ? (
-                    <ui.Status tone="neutral">未开启</ui.Status>
-                  ) : serviceBadge ? (
-                    <ui.Status tone={serviceBadge.tone}>{serviceBadge.label}</ui.Status>
-                  ) : null}
-                  <Chevron />
-                </span>
-              </button>
-              {expandedStep === 4 ? (
-                <div className="lk-step-body">
-                  <div className="lk-rows">
-                    <div className="lk-row-item">
-                      <div className="lk-row-main">
-                        <span className="lk-row-title">开启消息接收总开关</span>
-                        <span className="lk-row-sub">{bridgeSummary}</span>
-                      </div>
-                      <ui.Switch
-                        label="开启消息接收总开关"
-                        checked={inboundEnabled}
-                        disabled={preview || saving}
-                        onChange={checked => void savePatch({ inboundEnabled: checked })}
-                      />
-                    </div>
-                    <div className="lk-row-item">
-                      <div className="lk-row-main">
-                        <span className="lk-row-title">本地连通自测</span>
-                        <span className="lk-row-sub">
-                          {status.lastTrigger
-                            ? `最近一次：${status.lastTrigger.message}`
-                            : '不向真实飞书发信，直接向首条生效路由的目标 Agent 发一条测试话题'}
-                        </span>
-                      </div>
-                      <div className="lk-actions">
-                        <ui.Button
-                          size="sm"
-                          variant="outline"
-                          disabled={preview || testingId !== null || !status.triggerSupport || validEnabledRoutes.length === 0}
-                          loading={testingId !== null}
-                          onClick={() => void sendTest(validEnabledRoutes[0])}
-                        >
-                          发送测试
-                        </ui.Button>
-                        <ui.Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={preview || !service || elsewhere}
-                          onClick={() => runGestureAction(latch.plugin.services.restart(SERVICE))}
-                        >
-                          重启桥接
-                        </ui.Button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ) : null}
-            </li>
-          </ol>
+              ) : <ui.Button size="sm" variant="primary" disabled={preview || saving} onClick={openNewRoute}>选择机器人和 Agent</ui.Button>
+          )}
+          {routes.length > 0 && <p className="lk-section-desc">{bridgeSummary}</p>}
+          {readyAccount && !status.larkConversationDefaults && <p className="lk-step-desc">{status.sourceReplySupport ? '当前连接的回复将在 Latch 中提交审阅。' : '此版本的 Latch 仅支持接收来信。'}</p>}
+          {!inboundEnabled && <ui.Button size="sm" variant="outline" disabled={preview || saving}
+            onClick={() => void savePatch({inboundEnabled:true})}>恢复接收</ui.Button>}
+        </section>
+      )}
+      {status.cli.installed && <details className="lk-section">
+        <summary className="lk-section-title">账号与运行设置</summary>
+        {profiles.length > 0 && <div className="lk-well">{renderAccountItems()}</div>}
+        <MultiAccountGuide ui={ui} inWell />
+        <div className="lk-inline-row">
+          <span>接收飞书消息</span>
+          <ui.Switch label="接收飞书消息" checked={inboundEnabled} disabled={preview || saving}
+            onChange={checked => void savePatch({inboundEnabled:checked})} />
+          <div className="lk-actions">
+            {serviceBadge && <ui.Status tone={serviceBadge.tone}>{serviceBadge.label}</ui.Status>}
+            <ui.Button size="xs" variant="ghost" disabled={preview || !service || elsewhere}
+              onClick={() => runGestureAction(latch.plugin.services.restart(SERVICE))}>重启连接</ui.Button>
+          </div>
         </div>
-      ) : null}
-
-      {testNotice ? <ui.Notice tone="neutral">{testNotice}</ui.Notice> : null}
-      {error ? <ui.Notice tone="error">{error}</ui.Notice> : null}
+      </details>}
+      {testNotice && <ui.Notice tone="neutral">{testNotice}</ui.Notice>}
+      {error && <ui.Notice tone="error">{error}</ui.Notice>}
     </div>
   )
 }

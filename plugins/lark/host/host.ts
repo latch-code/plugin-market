@@ -64,6 +64,7 @@ export interface RuntimeAgentTarget {
 export interface RuntimeAgentBridge {
   readonly conversationReplies?: true
   readonly conversationReplyTiming?: true
+  readonly larkConversationDefaults?: true
   registerReplyHandler?(handler: (input: SourceReplyInput) => Promise<SourceReplyResult>, options: { outboundTools: readonly string[] }): void
   list(): Promise<RuntimeAgentTarget[]>
   trigger(input: {
@@ -110,6 +111,7 @@ export interface LarkStatusView {
   triggerSupport: boolean
   sourceReplySupport: boolean
   conversationReplies?: true
+  larkConversationDefaults?: true
   agents: RuntimeAgentTarget[]
   lastTrigger?: {
     at: string
@@ -314,9 +316,10 @@ export default defineHostModule({
     const context = rawContext as ExtendedContext
     const home = userInfo().homedir
     const inboundEnabled = context.settings.get('inboundEnabled') === true
-    const routes = resolveRoutes(key => context.settings.get(key))
     const sourceReplySupport = typeof context.agents?.registerReplyHandler === 'function'
     const conversationReplies = context.agents?.conversationReplies === true && context.agents?.conversationReplyTiming === true
+    const larkConversationDefaults = conversationReplies && sourceReplySupport && context.agents?.larkConversationDefaults === true
+    const routes = resolveRoutes(key => context.settings.get(key), larkConversationDefaults)
     const enabledRoutes = routes.filter(route => route.enabled)
     const bridgeTargets = buildBridgeTargets(enabledRoutes.filter(route => !route.sourceReply || sourceReplySupport))
     const legacyProfile = validProfile(context.settings.get('profile'))
@@ -328,7 +331,7 @@ export default defineHostModule({
     context.agents?.registerReplyHandler?.(input => sendSourceReply(
       input,
       () => context.settings.get('inboundEnabled') === true
-        ? resolveRoutes(key => context.settings.get(key)).find(route => route.id === input.target.route)
+        ? resolveRoutes(key => context.settings.get(key), larkConversationDefaults).find(route => route.id === input.target.route)
         : undefined,
       (args, options) => runLark(name => context.findCommand(name), home, undefined, args, options),
     ), { outboundTools: ['lark_reply_message', 'lark_send_message'] })
@@ -383,6 +386,8 @@ export default defineHostModule({
           await bridgeJson(conn, 'POST', '/events/ack', ack, controller.signal).catch(() => undefined)
           continue
         }
+        // Multiple answering Agents on one incoming message require a choice of who replies.
+        const singleResponder = matched.filter(route => route.sourceReply).length === 1
         let anyRetryable = false
         for (const route of matched) {
           if (controller.signal.aborted) break
@@ -390,14 +395,14 @@ export default defineHostModule({
           if (deliveredKeys.has(deliveryKey)) continue
           try {
             if (route.sourceReply && !sourceReplySupport) throw new Error('此路由需要支持原消息回复的 Host，请更新 Latch。')
-            const reply = route.sourceReply ? sourceReply(item, route, conversationReplies) : undefined
+            const reply = route.sourceReply ? sourceReply(item, route, conversationReplies && (!larkConversationDefaults || singleResponder), larkConversationDefaults) : undefined
             if (route.sourceReply && !reply) throw new Error('无法核实接收消息的机器人身份，请检查档案并重连。')
             const result = await context.agents.trigger({
               requestId: buildRequestId(item.event.messageId, route.id),
               agentId: route.agentId,
               threadKey: buildThreadKey(item.event, route.profile),
               title: buildThreadTitle(item.event, route),
-              prompt: buildTriggerPrompt(item.event, route, reply?.conversation ? 'conversation' : reply ? 'source' : 'legacy'),
+              prompt: buildTriggerPrompt(item.event, route, reply?.conversation ? 'conversation' : reply ? 'source' : route.sourceReply === false ? 'receive-only' : 'legacy'),
               ...(reply ? { reply } : {}),
             })
             rememberDelivered(deliveryKey)
@@ -512,6 +517,7 @@ export default defineHostModule({
           triggerSupport: context.agents !== undefined,
           sourceReplySupport,
           ...(conversationReplies ? { conversationReplies: true as const } : {}),
+          ...(larkConversationDefaults ? { larkConversationDefaults: true as const } : {}),
           agents,
           ...(lastTrigger ? { lastTrigger } : {}),
         }

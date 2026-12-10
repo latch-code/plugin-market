@@ -1,7 +1,7 @@
 // The Host retains this binding for the original input only. A draft contributes just its text.
 import { createHash } from 'node:crypto'
 import {
-  cleanText, parseBotOpenId, profileArgs, resolveReplyProfile, validChatId, validMessageId,
+  chatLabel, cleanText, parseBotOpenId, profileArgs, resolveReplyProfile, validChatId, validMessageId,
   validOpenId, type LarkRoute, type QueuedLarkEvent,
 } from '../service/lark.ts'
 
@@ -10,6 +10,7 @@ export interface SourceReply {
   destination: string
   message: string
   target: Record<string, string>
+  chat?: { kind: 'private' | 'group'; title?: string; sender?: string; body: string; truncated?: true }
   receivedAt?: string
   conversation?: { key: string; kind: 'private' | 'group-mention' }
 }
@@ -29,7 +30,7 @@ type Invoke = (args: readonly string[], options: { signal: AbortSignal; input?: 
 const routeHash = (route: LarkRoute): string => createHash('sha256').update(JSON.stringify(route)).digest('hex')
 const succeeded = (res: Result): boolean => res.code === 0 && res.signal === null && !res.timedOut
 
-export function sourceReply(item: QueuedLarkEvent, route: LarkRoute, conversationReplies = false): SourceReply | undefined {
+export function sourceReply(item: QueuedLarkEvent, route: LarkRoute, conversationReplies = false, conversationDefaults = false): SourceReply | undefined {
   const { account, event } = item
   if (!account || !validOpenId(account.botOpenId) || !validChatId(event.chatId) || !validMessageId(event.messageId)) return undefined
   const kind = event.chatType === 'p2p' ? 'private'
@@ -39,7 +40,18 @@ export function sourceReply(item: QueuedLarkEvent, route: LarkRoute, conversatio
   const arrival = item.receivedAt ? Date.parse(item.receivedAt) : NaN
   const reliableTime = Number.isFinite(arrival) && Number.isSafeInteger(event.createdAt)
   const routeRevision = routeHash(route)
+  const text = event.content.replace(/\r\n?/gu, '\n')
+  const body = cleanText(text, 2000)
+  const namedChat = route.allowedChatIds === event.chatId ? chatLabel(route.name) : undefined
+  const title = (event.chatType === 'p2p' ? event.senderName : event.chatName) ?? namedChat
   return {
+    ...(conversationDefaults && event.verifiedAudience ? { chat: {
+      kind: event.chatType === 'p2p' ? 'private' as const : 'group' as const,
+      ...(title ? { title } : {}),
+      ...(event.senderName ? { sender: event.senderName } : {}),
+      body: body || `（${cleanText(event.messageType, 30)} 消息）`,
+      ...(body.length < text.length ? { truncated: true as const } : {}),
+    } } : {}),
     ...(canRemember && reliableTime ? { receivedAt: new Date(Math.min(arrival, event.createdAt!)).toISOString() } : {}),
     ...(canRemember ? { conversation: {
       kind,
@@ -48,7 +60,7 @@ export function sourceReply(item: QueuedLarkEvent, route: LarkRoute, conversatio
     } } : {}),
     account: `${account.profile}（机器人）`,
     destination: `${event.chatType === 'group' ? '群聊' : '私聊'} · ${event.chatId}`,
-    message: cleanText(event.content.replace(/\r\n?/gu, '\n'), 300) || `（${cleanText(event.messageType, 30)} 消息）`,
+    message: cleanText(text, 300) || `（${cleanText(event.messageType, 30)} 消息）`,
     target: {
       route: route.id, routeHash: routeRevision, profile: account.profile,
       app: account.appId, bot: account.botOpenId, chat: event.chatId, message: event.messageId,

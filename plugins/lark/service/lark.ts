@@ -62,7 +62,7 @@ export interface LarkRoute {
   /** Omitted means lark-cli's active default profile. */
   profile?: string
   agentId: string
-  sourceReply?: true
+  sourceReply?: boolean
   scope: ChatScope
   allowedChatIds?: string
   allowedSenderIds?: string
@@ -91,6 +91,8 @@ export interface LarkMessageEvent {
   senderType: 'user' | 'bot'
   /** The platform explicitly identified a human sender and the kind of conversation. */
   verifiedAudience?: true
+  senderName?: string
+  chatName?: string
   messageType: string
   content: string
   rootId?: string
@@ -392,7 +394,12 @@ export function cleanText(value: string, maxChars: number): string {
   return clipText(value.replace(CONTROL_CHARS, '').trim(), maxChars)
 }
 
-function sanitizeRoute(raw: unknown, index: number, seenIds: Set<string>): LarkRoute | undefined {
+// An invalid saved filter must never turn into permission to reply to every conversation.
+function invalidRestriction(raw: unknown, normalized: string | undefined): boolean {
+  return raw != null && !normalized && (typeof raw !== 'string' || raw.trim().length > 0)
+}
+
+function sanitizeRoute(raw: unknown, index: number, seenIds: Set<string>, conversationDefaults = false): LarkRoute | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const record = raw as Record<string, unknown>
   const agentId = validAgentId(record.agentId)
@@ -404,6 +411,8 @@ function sanitizeRoute(raw: unknown, index: number, seenIds: Set<string>): LarkR
   const profile = validProfile(record.profile)
   const allowedChatIds = normalizeAllowlistString(record.allowedChatIds, validChatId)
   const allowedSenderIds = normalizeAllowlistString(record.allowedSenderIds, validOpenId)
+  if (conversationDefaults && (invalidRestriction(record.profile, profile)
+    || invalidRestriction(record.allowedChatIds, allowedChatIds) || invalidRestriction(record.allowedSenderIds, allowedSenderIds))) return undefined
   return {
     id,
     ...(name ? { name } : {}),
@@ -411,14 +420,14 @@ function sanitizeRoute(raw: unknown, index: number, seenIds: Set<string>): LarkR
     ...(profile ? { profile } : {}),
     agentId,
     scope: normalizeScope(record.scope),
-    ...(record.sourceReply === true ? { sourceReply: true } : {}),
+    ...(typeof record.sourceReply === 'boolean' ? { sourceReply: record.sourceReply } : conversationDefaults ? { sourceReply: true } : {}),
     ...(allowedChatIds ? { allowedChatIds } : {}),
     ...(allowedSenderIds ? { allowedSenderIds } : {}),
   }
 }
 
 /** Parses stored `routesJson` string; returns `undefined` if absent or malformed. */
-export function parseRoutes(raw: unknown): LarkRoute[] | undefined {
+export function parseRoutes(raw: unknown, conversationDefaults = false): LarkRoute[] | undefined {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
   if (!trimmed) return undefined
@@ -432,7 +441,7 @@ export function parseRoutes(raw: unknown): LarkRoute[] | undefined {
   const seenIds = new Set<string>()
   const routes: LarkRoute[] = []
   for (let i = 0; i < parsed.length && routes.length < MAX_ROUTES; i++) {
-    const route = sanitizeRoute(parsed[i], i, seenIds)
+    const route = sanitizeRoute(parsed[i], i, seenIds, conversationDefaults)
     if (route) routes.push(route)
   }
   return routes
@@ -461,14 +470,18 @@ export type RouteSettingKey = 'routesJson' | 'targetAgentId' | 'chatScope' | 'al
  * Resolves configured routes: prefers `routesJson` when present; otherwise falls back to
  * legacy single-route settings (`targetAgentId`, `chatScope`, `allowedChatIds`, `allowedSenderIds`, `profile`).
  */
-export function resolveRoutes(read: (key: RouteSettingKey) => unknown): LarkRoute[] {
-  const parsed = parseRoutes(read('routesJson'))
+export function resolveRoutes(read: (key: RouteSettingKey) => unknown, conversationDefaults = false): LarkRoute[] {
+  const stored = read('routesJson')
+  const parsed = parseRoutes(stored, conversationDefaults)
   if (parsed !== undefined) return parsed
+  if (conversationDefaults && typeof stored === 'string' && stored.trim()) return []
   const legacyAgent = validAgentId(read('targetAgentId'))
   if (!legacyAgent) return []
   const profile = validProfile(read('profile'))
   const allowedChatIds = normalizeAllowlistString(read('allowedChatIds'), validChatId)
   const allowedSenderIds = normalizeAllowlistString(read('allowedSenderIds'), validOpenId)
+  if (conversationDefaults && (invalidRestriction(read('profile'), profile)
+    || invalidRestriction(read('allowedChatIds'), allowedChatIds) || invalidRestriction(read('allowedSenderIds'), allowedSenderIds))) return []
   return [
     {
       id: 'default',
@@ -476,6 +489,7 @@ export function resolveRoutes(read: (key: RouteSettingKey) => unknown): LarkRout
       ...(profile ? { profile } : {}),
       agentId: legacyAgent,
       scope: normalizeScope(read('chatScope')),
+      ...(conversationDefaults ? { sourceReply: true } : {}),
       ...(allowedChatIds ? { allowedChatIds } : {}),
       ...(allowedSenderIds ? { allowedSenderIds } : {}),
     },
@@ -491,7 +505,7 @@ export function buildBridgeTargets(routes: readonly LarkRoute[]): BridgeProfileT
     const existing = byKey.get(key)
     if (existing) {
       existing.scope = widerScope(existing.scope, route.scope)
-      if (existing.sourceReply !== route.sourceReply) existing.receiveUnbound = true
+      if (Boolean(existing.sourceReply) !== (route.sourceReply === true)) existing.receiveUnbound = true
       if (route.sourceReply) existing.sourceReply = true
     } else if (byKey.size < MAX_PROFILES) {
       byKey.set(key, {
@@ -535,6 +549,12 @@ export function matchRoutes(
   return matched
 }
 
+export function chatLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const label = clipText(value.replace(TITLE_STRIP_CHARS, '').trim(), 80)
+  return label && !validOpenId(label) && !validChatId(label) ? label : undefined
+}
+
 /** Parses one NDJSON line emitted by `lark-cli event consume im.message.receive_v1 --as bot`. */
 export function parseEventLine(line: string): LarkMessageEvent | undefined {
   const trimmed = line.trim()
@@ -559,6 +579,9 @@ export function parseEventLine(line: string): LarkMessageEvent | undefined {
   const chatType = parsed.chat_type === 'group' ? 'group' : 'p2p'
   const senderType = parsed.sender_type === 'bot' ? 'bot' : 'user'
   const senderId = typeof parsed.sender_id === 'string' ? parsed.sender_id.trim() : ''
+  // Optional labels from the event envelope. A mention or a fragment of message text cannot identify the sender.
+  const senderName = parsed.sender_type === 'user' && validOpenId(senderId) ? chatLabel(parsed.sender_name) : undefined
+  const chatName = parsed.chat_type === 'group' ? chatLabel(parsed.chat_name) : undefined
   const messageType = typeof parsed.message_type === 'string' ? cleanText(parsed.message_type, 32) || 'text' : 'text'
   const content = typeof parsed.content === 'string' ? cleanText(parsed.content, 8000) : ''
   const rootId = typeof parsed.root_id === 'string' && MESSAGE_ID_RE.test(parsed.root_id.trim()) ? parsed.root_id.trim() : undefined
@@ -582,6 +605,8 @@ export function parseEventLine(line: string): LarkMessageEvent | undefined {
     chatType,
     senderId,
     senderType,
+    ...(senderName ? { senderName } : {}),
+    ...(chatName ? { chatName } : {}),
     ...(parsed.sender_type === 'user' && (parsed.chat_type === 'p2p' || parsed.chat_type === 'group') ? { verifiedAudience: true as const } : {}),
     messageType,
     content,
@@ -679,12 +704,12 @@ export function buildThreadTitle(
 export function buildTriggerPrompt(
   event: LarkMessageEvent,
   route?: Pick<LarkRoute, 'name' | 'profile'>,
-  replyMode: 'legacy' | 'source' | 'conversation' = 'legacy',
+  replyMode: 'legacy' | 'receive-only' | 'source' | 'conversation' = 'legacy',
 ): string {
   const cleanProfile = validProfile(route?.profile)
   const cleanRouteName = route?.name ? cleanText(route.name, 40) : undefined
   const profileHint = cleanProfile ? `（传入 profile: "${cleanProfile}"）` : ''
-  const legacyHint = `这条路由只接收来信。需要回复且本轮有 lark_reply_message 工具时，可调用它${profileHint}提交审批；工具不可用时，在 Latch 留下回复草稿。用户也可在飞书插件的对应路由开启「通过 Latch 回复原消息」。`
+  const legacyHint = `这条路由只接收来信。需要回复且本轮有 lark_reply_message 工具时，可调用它${profileHint}提交审批；工具不可用时，在 Latch 留下回复草稿。`
   const lines = [
     `来源：飞书 / Lark（${event.chatType === 'group' ? '群聊' : '私聊'}）`,
     ...(cleanProfile ? [`profile: ${cleanProfile}`] : []),
@@ -704,6 +729,8 @@ export function buildTriggerPrompt(
       ? '需要回复时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏。围栏内写给这个对话的完整正文，只使用适合向对方分享的信息。Latch 按用户为这个会话选择的方式发送。无需回复时，在 Latch 内正常说明。'
       : replyMode === 'source'
       ? '请先判断是否需要回复原消息。需要时，最终答复只写一个以 ```latch-reply 开始、以 ``` 结束的 Markdown 围栏，围栏内只写准备给对方看的完整正文。Latch 会把正文交给用户审阅，批准后由收到此消息的机器人回复原消息。无需回复时，正常在 Latch 内说明。'
+      : replyMode === 'receive-only'
+      ? '用户已为此连接选择仅接收来信。将处理结果留在 Latch。'
       : legacyHint,
   ]
   return lines.join('\n')
