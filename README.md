@@ -18,7 +18,7 @@ This repository holds the plugins maintained by the Latch authors and the catalo
 
 Install in the Latch desktop app on the Mac that runs Latch. Every route saves a draft first.
 
-- **Marketplace.** Open **Plugin marketplace** from the sidebar. **Bundled with Latch** lists the copies of these plugins included in your Latch build, which can be older than this repository. Choose a plugin, then **Review and install**.
+- **Marketplace.** Open **Plugin marketplace** from the sidebar. **Latch official** fetches the live catalog and all official plugins (including **Lark / Feishu**) directly from this repository's `main` branch over anonymous public HTTPS, falling back to the bundled copies offline. Choose a plugin, then **Review and install** (or **Review update** when a newer version is published).
 - **GitHub URL.** In the marketplace, choose **Add plugin**, enter `https://github.com/latch-code/plugin-market` in **npm package name, GitHub URL, or folder path**, and choose **Find**. A `/tree/<branch-or-tag>` suffix selects another ref. Latch reads GitHub anonymously at a fixed commit, without a token or sign-in, so this works only for public repositories.
 - **Local checkout or bundle.** Clone the repository on that Mac and enter the checkout's absolute path or a `~/` path in the same field. The path cannot be in a hidden folder, `~/Library` or the Latch data directory. You can also run `npm run pack` and enter the path of a bundle in `plugins/<id>/releases/`, or choose it with **Settings › Plugins › Import file…**.
 

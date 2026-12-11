@@ -61,10 +61,10 @@ npx latch-plugin init plugins/<id> --template basic   # 或 settings-page、mode
 
 - **测试 Host 模块。** `createTestContext({ settings?, secrets?, config?, commands? })` 返回记录全部注册的 `PluginContext`（`tools`、`uiPanels`、`clientPanels`、`methods`、`skills`、`providers`、`harnesses` 等）。用 `await plugin.activate(context, context.config)` 激活，再断言注册了什么。`context.call(name, input, { local? })` 像 Host 那样调用注册的方法，输入与结果经 JSON 并有超时；`dispose()` 逆序运行清理。它不检查 Latch 的安全（设备 scope、审计、页面能力、限速），这些要在真正的 Latch 里试。见 [release-review 的测试](plugins/release-review/test/host.test.ts)。
 - **页面类型。** 页面入口第一行写 `/// <reference types="@latch-code/plugin-sdk/page" />`，插件的 `tsconfig.json` 设 `"jsx": "react-jsx"` 与 `"types": []`、包含 `src`，见 [release-check](plugins/release-check/)。React 的类型来自根目录的 `@types/react`。
-- **类型生成。** `npx latch-plugin types plugins/<id>` 按声明写 `src/latch-plugin.d.ts`：`settings` 的键与值类型（给 `context.settings.get` 与 `secret`），以及页面在 `plugin.methods` 中列出的方法名（给 `latch.plugin.call`）。提交这个文件，改了其中任何一项后重新运行；文件过期时 `latch-plugin check` 会提示。这里的插件都没有声明设置或方法，所以都没有这个文件。
+- **类型生成。** `npx latch-plugin types plugins/<id>` 按声明写 `src/latch-plugin.d.ts`：`settings` 的键与值类型（给 `context.settings.get` 与 `secret`），以及页面在 `plugin.methods` 中列出的方法名（给 `latch.plugin.call`）。提交这个文件，改了其中任何一项后重新运行；文件过期时 `latch-plugin check` 会提示。本仓库中声明了设置、Host 方法、托管回环服务与设置页的示例见 [lark](plugins/lark/src/latch-plugin.d.ts)。
 - **命令。** 在 Host 模块里用 `context.findCommand(name)` 按 Host 看到的 PATH 找程序；`/node` 的 `findCommand` 只看模块自己的进程。抛出普通的 `Error`：SDK 没有自己的错误类。
 
-Latch 还为插件提供以下能力，这里的插件目前都没有使用（见 [插件开发](https://github.com/latch-code/latch/blob/main/docs/PLUGIN-DEVELOPMENT.md) 与 [插件页面](https://github.com/latch-code/latch/blob/main/docs/APP-PAGES.md)）：
+Latch 还为插件提供以下能力（本仓库中的 [lark](plugins/lark/) 已使用设置、Host 方法、托管服务与设置页，完整契约见 [插件开发](https://github.com/latch-code/latch/blob/main/docs/PLUGIN-DEVELOPMENT.md) 与 [插件页面](https://github.com/latch-code/latch/blob/main/docs/APP-PAGES.md)）：
 
 - **设置。** 声明中的 `settings` 定义至多 32 个字段（`text`、`number`、`boolean`、`select`、`path` 或 `secret`），由人在「设置 › 插件 › 选项」中填写。Host 模块在 `activate` 里用 `context.settings.get(key)` 与 `context.settings.secret(key)` 读取，保存修改后 Host 再激活一次。秘密值不回到任何设备或页面。
 - **给自己页面的 Host 方法。** `context.registerMethod({ name, access, local, timeoutMs, run })` 注册的方法，插件的页面在 `plugin.methods` 能力中列出名字后用 `latch.plugin.call(name, input)` 调用。输入与结果都是 JSON。
@@ -94,7 +94,7 @@ Latch 还为插件提供以下能力，这里的插件目前都没有使用（�
 - `agent`：Agent 得到什么，包括工具不核实的内容。
 - `access`：哪些代码以什么权限运行、页面能力，以及应用前需在 Mac 上确认。
 
-Latch 读取源码目录清单时忽略 `facets`、`en` 和 `zh`；它们由 `npm run check` 和 Latch 随附的插件市场读取。读取器也接受预先构建的条目，含 `id`、`version`、`bundle`、`sha256` 及可选的 `name`、`description`；本目录清单只列源码目录。文件路径的每一段以字母、数字、`_` 或 `-` 开头，不能经过 `node_modules`、`dist` 或 `build` 目录，也不能用看起来像密钥或私钥的名称。
+Latch 的官方目录读取器、`npm run check`、官网插件市场（`/plugins/`）与随附市场都会读取源码目录清单中的 `facets`、`en` 和 `zh`；第三方普通源码目录清单省略这些字段时仍可读取。读取器也接受预先构建的条目，含 `id`、`version`、`bundle`、`sha256` 及可选的 `name`、`description`；本目录清单只列源码目录。文件路径的每一段以字母、数字、`_` 或 `-` 开头，不能经过 `node_modules`、`dist` 或 `build` 目录，也不能用看起来像密钥或私钥的名称。
 
 ## 版本
 
