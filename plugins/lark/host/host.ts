@@ -10,6 +10,8 @@ import { userInfo } from 'node:os'
 import { dirname } from 'node:path'
 import { defineHostModule, type PluginContext } from '@latch-code/plugin-sdk'
 import { runCommand } from '@latch-code/plugin-sdk/node'
+import { ConversationDecisions, receive } from './decisions.ts'
+import type { PluginDecisionBridge } from './decisions-sdk.ts'
 import { toolMessageBody } from './message-format.ts'
 import { sendSourceReply, sourceReply, type SourceReply, type SourceReplyInput, type SourceReplyResult } from './source-reply.ts'
 import type { AggregateBridgeState, ProfileWorkerSnapshot } from '../service/bridge.ts'
@@ -21,7 +23,6 @@ import {
   buildTriggerPrompt,
   cleanText,
   cliEnvironment,
-  matchRoutes,
   MAX_PROFILES,
   parseAuthStatus,
   parseBotName,
@@ -62,7 +63,7 @@ export interface RuntimeAgentTarget {
   canTrigger: boolean
 }
 
-export interface RuntimeAgentBridge {
+export interface RuntimeAgentBridge extends PluginDecisionBridge {
   readonly conversationReplies?: true
   readonly conversationReplyTiming?: true
   readonly larkConversationDefaults?: true
@@ -113,6 +114,8 @@ export interface LarkStatusView {
   sourceReplySupport: boolean
   conversationReplies?: true
   larkConversationDefaults?: true
+  /** This Host can let a permitted person answer an Agent's question in the conversation. */
+  conversationDecisions?: true
   agents: RuntimeAgentTarget[]
   lastTrigger?: {
     at: string
@@ -320,6 +323,8 @@ export default defineHostModule({
     const sourceReplySupport = typeof context.agents?.registerReplyHandler === 'function'
     const conversationReplies = context.agents?.conversationReplies === true && context.agents?.conversationReplyTiming === true
     const larkConversationDefaults = conversationReplies && sourceReplySupport && context.agents?.larkConversationDefaults === true
+    // Only such a Host knows `reply.sender`; an older one refuses a reply source with a field it does not know.
+    const conversationDecisions = sourceReplySupport && context.agents?.conversationDecisions === true
     const routes = resolveRoutes(key => context.settings.get(key), larkConversationDefaults)
     const enabledRoutes = routes.filter(route => route.enabled)
     const bridgeTargets = buildBridgeTargets(enabledRoutes.filter(route => !route.sourceReply || sourceReplySupport))
@@ -329,19 +334,35 @@ export default defineHostModule({
     const defaultToolProfile =
       legacyProfile ?? (routeProfiles.length === 1 && routes.every(r => r.profile === routeProfiles[0]) ? routeProfiles[0] : undefined)
 
-    context.agents?.registerReplyHandler?.(input => sendSourceReply(
+    // One path for every message this module writes into the conversation an event came from.
+    const deliver = (input: SourceReplyInput, format?: 'literal') => sendSourceReply(
       input,
       () => context.settings.get('inboundEnabled') === true
         ? resolveRoutes(key => context.settings.get(key), larkConversationDefaults).find(route => route.id === input.target.route)
         : undefined,
       (args, options) => runLark(name => context.findCommand(name), home, undefined, args, options),
-    ), { outboundTools: ['lark_reply_message', 'lark_send_message'] })
+      format,
+    )
+    context.agents?.registerReplyHandler?.(input => deliver(input), { outboundTools: ['lark_reply_message', 'lark_send_message'] })
 
     let lastTrigger: LarkStatusView['lastTrigger']
     let configSynced = false
     const deliveredKeys = new Set<string>()
     const deliveredOrder: string[] = []
     const controller = new AbortController()
+
+    // Optional: an Agent's single-choice question shown in the conversation, answered there with its number. A Host
+    // without the capability has none of these members, registers nothing and is sent no sender.
+    const agents = context.agents
+    const decisions = conversationDecisions && agents && typeof agents.registerDecisionHandler === 'function' && typeof agents.decide === 'function'
+      ? new ConversationDecisions({
+          decide: input => agents.decide!(input),
+          send: input => deliver(input, 'literal'),
+          signal: controller.signal,
+          log: text => console.warn(`[lark] ${text}`),
+        })
+      : undefined
+    if (decisions) agents!.registerDecisionHandler!(offer => decisions.show(offer), { settled: settlement => decisions.settled(settlement) })
 
     function rememberDelivered(key: string): void {
       if (deliveredKeys.has(key)) return
@@ -382,13 +403,19 @@ export default defineHostModule({
         if (controller.signal.aborted) break
         if (!item || typeof item.id !== 'string' || !item.event) continue
         const ack = { ids: [item.id], ...(item.leaseId ? { leaseId: item.leaseId } : {}) }
-        const matched = matchRoutes(enabledRoutes, item.profile, item.event)
-        if (matched.length === 0) {
+        // The route filter comes first. A number that an accepted message sends back to a question shown in its
+        // conversation is the answer to that question, not a new message for the Agent.
+        const { matched, replies, answered } = await receive(
+          item,
+          enabledRoutes,
+          (route, singleResponder) => sourceReply(item, route, conversationReplies && (!larkConversationDefaults || singleResponder),
+            larkConversationDefaults, conversationDecisions),
+          decisions,
+        )
+        if (matched.length === 0 || answered) {
           await bridgeJson(conn, 'POST', '/events/ack', ack, controller.signal).catch(() => undefined)
           continue
         }
-        // Multiple answering Agents on one incoming message require a choice of who replies.
-        const singleResponder = matched.filter(route => route.sourceReply).length === 1
         let anyRetryable = false
         for (const route of matched) {
           if (controller.signal.aborted) break
@@ -396,8 +423,9 @@ export default defineHostModule({
           if (deliveredKeys.has(deliveryKey)) continue
           try {
             if (route.sourceReply && !sourceReplySupport) throw new Error('此路由需要支持原消息回复的 Host，请更新 Latch。')
-            const reply = route.sourceReply ? sourceReply(item, route, conversationReplies && (!larkConversationDefaults || singleResponder), larkConversationDefaults) : undefined
+            const reply = replies.get(route)
             if (route.sourceReply && !reply) throw new Error('无法核实接收消息的机器人身份，请检查档案并重连。')
+            decisions?.remember(reply)
             const result = await context.agents.trigger({
               requestId: buildRequestId(item.event.messageId, route.id),
               agentId: route.agentId,
@@ -519,6 +547,7 @@ export default defineHostModule({
           sourceReplySupport,
           ...(conversationReplies ? { conversationReplies: true as const } : {}),
           ...(larkConversationDefaults ? { larkConversationDefaults: true as const } : {}),
+          ...(decisions ? { conversationDecisions: true as const } : {}),
           agents,
           ...(lastTrigger ? { lastTrigger } : {}),
         }

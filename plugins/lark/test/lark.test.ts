@@ -700,6 +700,8 @@ if (args[0] === 'im' && ['+messages-reply', '+messages-send'].includes(args[1]))
       assert.equal(ciTrigger.reply.account, 'bot-b（机器人）')
       assert.deepEqual(ciTrigger.reply.chat, { kind: 'group', title: 'CI 告警群', body: '主干单测红了' })
       assert.match(ciTrigger.reply.destination, /oc_ci_group/u)
+      // This Host does not offer conversation decisions: it is told no sender, which it would refuse.
+      assert.equal('sender' in ciTrigger.reply, false)
       assert.ok(handler)
       const approvedText = '  @example 第一行\n第二行末尾留空格  '
       const operationId = 'bc81f0a7-19be-47de-94aa-b3c8d8449e55'
@@ -805,6 +807,49 @@ if (args[0] === 'im' && ['+messages-reply', '+messages-send'].includes(args[1]))
       assert.equal(triggerCount, 0)
     } finally {
       await ctx.dispose()
+    }
+  })
+
+  it('registers a decision handler only on a Host that offers conversation decisions', async () => {
+    const activate = async (bridge: Partial<RuntimeAgentBridge>) => {
+      const calls: string[] = []
+      const ctx = createTestContext({ settings: {
+        inboundEnabled: true,
+        routesJson: serializeRoutes([{ id: 'r_one', sourceReply: true, enabled: true, agentId: AGENT_1, scope: 'p2p' }]),
+      } })
+      const agents: RuntimeAgentBridge = {
+        list: async () => [],
+        trigger: async () => ({ sessionId: 'test', created: true, replayed: false }),
+        registerReplyHandler() { calls.push('reply') },
+        registerDecisionHandler(handler, options) {
+          assert.equal(typeof handler, 'function')
+          assert.equal(typeof options?.settled, 'function')
+          calls.push('decision')
+        },
+        decide: async () => ({ status: 'refused', reason: 'expired' }),
+        ...bridge,
+      }
+      Object.assign(ctx, { agents })
+      try {
+        await plugin.activate(ctx)
+        return { calls, offered: ((await ctx.call('status')) as LarkStatusView).conversationDecisions }
+      } finally {
+        await ctx.dispose()
+      }
+    }
+    // The reply handler comes first, then the decision handler, once.
+    assert.deepEqual(await activate({ conversationDecisions: true }), { calls: ['reply', 'decision'], offered: true })
+    // Without the capability nothing more is registered, whatever members happen to exist.
+    assert.deepEqual(await activate({}), { calls: ['reply'], offered: undefined })
+    const lacking: Array<[string, Partial<RuntimeAgentBridge>]> = [
+      ['registerDecisionHandler', { registerDecisionHandler: undefined }],
+      ['decide', { decide: undefined }],
+      ['registerReplyHandler', { registerReplyHandler: undefined }],
+    ]
+    for (const [missing, without] of lacking) {
+      const result = await activate({ conversationDecisions: true, ...without })
+      assert.equal(result.calls.includes('decision'), false, missing)
+      assert.equal(result.offered, undefined, missing)
     }
   })
 
