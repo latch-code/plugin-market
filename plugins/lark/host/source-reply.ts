@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { messageBody, type ReplyFormat } from './message-format.ts'
 import {
   chatLabel, cleanText, parseBotOpenId, profileArgs, resolveReplyProfile, validChatId, validMessageId,
-  validOpenId, type LarkRoute, type QueuedLarkEvent,
+  validOpenId, type BoundLarkAccount, type LarkRoute, type QueuedLarkEvent,
 } from '../service/lark.ts'
 
 export interface SourceReply {
@@ -14,6 +14,8 @@ export interface SourceReply {
   chat?: { kind: 'private' | 'group'; title?: string; sender?: string; body: string; truncated?: true }
   receivedAt?: string
   conversation?: { key: string; kind: 'private' | 'group-mention' }
+  /** Only for a Host with `conversationDecisions`: an older Host refuses a source with a field it does not know. */
+  sender?: { key: string; name?: string }
 }
 
 export interface SourceReplyInput {
@@ -31,13 +33,24 @@ type Invoke = (args: readonly string[], options: { signal: AbortSignal; input?: 
 const routeHash = (route: LarkRoute): string => createHash('sha256').update(JSON.stringify(route)).digest('hex')
 const succeeded = (res: Result): boolean => res.code === 0 && res.signal === null && !res.timedOut
 
-export function sourceReply(item: QueuedLarkEvent, route: LarkRoute, conversationReplies = false, conversationDefaults = false): SourceReply | undefined {
+/**
+ * The stable identity of one person as one app sees them: an open_id belongs to the app that received the event. Only
+ * event metadata goes in, never message text, and neither the route nor the profile's local name, so that editing
+ * either leaves the person the same.
+ */
+export function senderKey(account: Pick<BoundLarkAccount, 'appId'>, senderId: string): string {
+  return createHash('sha256').update(JSON.stringify(['lark-sender', account.appId, senderId])).digest('hex')
+}
+
+export function sourceReply(
+  item: QueuedLarkEvent, route: LarkRoute, conversationReplies = false, conversationDefaults = false, conversationDecisions = false,
+): SourceReply | undefined {
   const { account, event } = item
   if (!account || !validOpenId(account.botOpenId) || !validChatId(event.chatId) || !validMessageId(event.messageId)) return undefined
+  const person = event.verifiedAudience && event.senderType === 'user' && validOpenId(event.senderId) && event.senderId !== account.botOpenId
   const kind = event.chatType === 'p2p' ? 'private'
     : event.chatType === 'group' && event.mentions.some(mention => mention.id === account.botOpenId) ? 'group-mention' : undefined
-  const canRemember = conversationReplies && kind && event.verifiedAudience && event.senderType === 'user'
-    && validOpenId(event.senderId) && event.senderId !== account.botOpenId
+  const canRemember = conversationReplies && kind && person
   const arrival = item.receivedAt ? Date.parse(item.receivedAt) : NaN
   const reliableTime = Number.isFinite(arrival) && Number.isSafeInteger(event.createdAt)
   const routeRevision = routeHash(route)
@@ -59,6 +72,10 @@ export function sourceReply(item: QueuedLarkEvent, route: LarkRoute, conversatio
       key: createHash('sha256').update(JSON.stringify([routeRevision, account.profile, account.appId, account.botOpenId,
         kind, event.chatId, kind === 'private' ? event.senderId : null])).digest('hex'),
     } } : {}),
+    ...(conversationDecisions && person ? { sender: {
+      key: senderKey(account, event.senderId),
+      ...(event.senderName ? { name: event.senderName } : {}),
+    } } : {}),
     account: `${account.profile}（机器人）`,
     destination: `${event.chatType === 'group' ? '群聊' : '私聊'} · ${event.chatId}`,
     message: cleanText(text, 300) || `（${cleanText(event.messageType, 30)} 消息）`,
@@ -74,6 +91,7 @@ export async function sendSourceReply(
   { target, text, operationId, signal, authorize }: SourceReplyInput,
   currentRoute: () => LarkRoute | undefined,
   invoke: Invoke,
+  format: ReplyFormat | 'auto' | 'literal' = 'auto',
 ): Promise<SourceReplyResult> {
   const route = currentRoute()
   const matchesRoute = (now: LarkRoute | undefined) =>
@@ -96,7 +114,7 @@ export async function sendSourceReply(
   }
 
   try {
-    const { msg_type, content, format } = messageBody(text, 'auto')
+    const { msg_type, content, format: sentAs } = messageBody(text, format)
     const data = { msg_type, content, uuid: operationId, ...(target.thread === 'true' ? { reply_in_thread: true } : {}) }
     const result = await invoke([
       ...profileArgs(target.app), 'api', 'POST', `/open-apis/im/v1/messages/${target.message}/reply`,
@@ -106,7 +124,7 @@ export async function sendSourceReply(
       const response = JSON.parse(result.stdout) as { ok?: unknown; data?: { message_id?: unknown; chat_id?: unknown } } | null
       const receipt = response?.data?.message_id
       if (response?.ok === true && typeof receipt === 'string' && validMessageId(receipt) && receipt !== target.message && response.data?.chat_id === target.chat) {
-        return { status: 'sent', receipt, format }
+        return { status: 'sent', receipt, format: sentAs }
       }
     }
   } catch {
