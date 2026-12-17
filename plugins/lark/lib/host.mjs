@@ -80,24 +80,7 @@ function runCommand(path, args, options) {
   });
 }
 
-// host/message-format.ts
-var blockMarkup = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:[-*+]|\d{1,9}[.)])[ \t]+|`{3,}|~{3,}|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$|\|?\s*:?-{3,}:?\s*\|)/mu;
-var inlineMarkup = /(`+)[^\n]*?\1|(\*{1,3}|_{1,3}|~~)(?=\S)[^\n]*?\S\2|\[[^\]\n]+\](?:\(|\[)|<https?:\/\//iu;
-var platformMarkup = /!\[|<\s*\/?\s*(?:at|person|img|image|a|button|interactive_container)\b|&(?:lt\b|amp;|#)/iu;
-var nonWebLink = /\]\((?!\s*<?https?:\/\/)|^ {0,3}\[[^\]\n]+\]:(?!\s*<?https?:\/\/)|<(?!https?:\/\/)[a-z][a-z\d+.-]*:/imu;
-function messageBody(text, preference) {
-  const literal = platformMarkup.test(text) || nonWebLink.test(text);
-  const markdown = !literal && (preference === "markdown" || preference === "auto" && (blockMarkup.test(text) || inlineMarkup.test(text)));
-  const post = markdown || literal;
-  const content = post ? { zh_cn: { content: [[{ tag: markdown ? "md" : "text", text }]] } } : { text };
-  return { msg_type: post ? "post" : "text", content: JSON.stringify(content), format: markdown ? "markdown" : "text" };
-}
-function toolMessageBody(text, preference) {
-  const body = messageBody(text, preference);
-  return body.msg_type === "text" ? { flags: ["--text", "-"], input: text } : { flags: ["--msg-type", "post", "--content", "-"], input: body.content.replaceAll("<", "\\u003c") };
-}
-
-// host/source-reply.ts
+// host/decisions.ts
 import { createHash as createHash2 } from "node:crypto";
 
 // service/lark.ts
@@ -219,9 +202,9 @@ function parseEventDryRun(stdout) {
     if (parsed.ok !== true || parsed.dry_run !== true || !decision || decision.event_key !== "im.message.receive_v1") {
       return void 0;
     }
-    const list = Array.isArray(decision.preconditions) ? decision.preconditions : [];
+    const list2 = Array.isArray(decision.preconditions) ? decision.preconditions : [];
     const check = (name) => {
-      const entry = list.find(
+      const entry = list2.find(
         (item) => item && typeof item === "object" && item.name === name
       );
       return entry ? entry.status === "ok" : void 0;
@@ -434,6 +417,24 @@ function chatLabel(value) {
   const label = clipText(value.replace(TITLE_STRIP_CHARS, "").trim(), 80);
   return label && !validOpenId(label) && !validChatId(label) ? label : void 0;
 }
+function normalizeForBot(event, botOpenId) {
+  if (!botOpenId) return event;
+  const ownMentions = event.mentions.filter((item) => item.id === botOpenId);
+  const mentionedBot = ownMentions.length > 0;
+  if (!mentionedBot) return { ...event, mentionedBot: false };
+  let text = event.content;
+  for (const mention of ownMentions) {
+    if (mention.key) text = text.split(mention.key).join("");
+  }
+  text = text.replace(/<at\b[^>]*user_id=["']([^"']+)["'][^>]*>[^<]*<\/at>/gu, (tag, userId) => userId === botOpenId ? "" : tag).trim();
+  for (const mention of ownMentions) {
+    const label = mention.name ? `@${mention.name}` : `@${botOpenId}`;
+    if (text.startsWith(label) && (text.length === label.length || /\s/u.test(text[label.length]))) {
+      text = text.slice(label.length).trimStart();
+    }
+  }
+  return { ...event, content: text, mentionedBot: true };
+}
 function shouldForwardEvent(event, filter) {
   if (event.senderType === "bot") return false;
   if (filter.botOpenId && event.senderId === filter.botOpenId) return false;
@@ -497,14 +498,302 @@ function buildTriggerPrompt(event, route, replyMode = "legacy") {
   return lines.join("\n");
 }
 
+// host/decisions.ts
+var MAX_SHOWN = 256;
+var MAX_ORIGINS = 256;
+var MAX_VERDICTS = 1024;
+var MAX_OPTIONS = 9;
+var isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var list = (value) => Array.isArray(value) ? value : [];
+var oneLine = (value, max) => typeof value === "string" ? cleanText(value.replace(/\s+/gu, " "), max) : "";
+function put(map, key, value, max) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+function parseChoice(text, count) {
+  const match = /^([1-9１-９][0-9０-９]?)[.、。]?$/u.exec(text.trim());
+  if (!match) return void 0;
+  const value = Number(match[1].replace(/[０-９]/gu, (digit) => String.fromCharCode(digit.charCodeAt(0) - 65248)));
+  return value >= 1 && value <= count ? value : void 0;
+}
+function choiceText(event, botOpenId) {
+  return event.messageType === "text" ? normalizeForBot(event, botOpenId).content : void 0;
+}
+function clock(until, now, timeZone) {
+  const format = new Intl.DateTimeFormat("en-US", {
+    ...timeZone ? { timeZone } : {},
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+  const parts = (stamp) => Object.fromEntries(format.formatToParts(stamp).map((part) => [part.type, part.value]));
+  const end = parts(until);
+  const start = parts(now);
+  const time = `${(end.hour ?? "").padStart(2, "0")}:${(end.minute ?? "").padStart(2, "0")}`;
+  return end.year === start.year && end.month === start.month && end.day === start.day ? time : `${end.month}月${end.day}日 ${time}`;
+}
+function decisionText(offer, shown) {
+  const labels = list(offer.options).map((option) => isRecord(option) ? oneLine(option.label, 80) : "");
+  if (labels.length < 2 || labels.length > MAX_OPTIONS || labels.some((label) => !label)) return void 0;
+  const title = oneLine(offer.title, 80);
+  const lines = list(offer.lines).map((line) => oneLine(line, 200)).filter(Boolean).slice(0, 2);
+  const how = shown.group ? "@我并回复数字选择" : "回复数字选择";
+  return [
+    ...title ? [title] : [],
+    ...lines,
+    ...labels.map((label, index) => `${index + 1}. ${label}`),
+    `${how}（${shown.until} 前有效），也可以回 Latch 里选。`
+  ].join("\n");
+}
+function refusalLine(reason) {
+  switch (reason) {
+    case "already-answered":
+      return "这个提问已经有人答过了。";
+    case "expired":
+      return "这个提问已结束。";
+    case "confirm-in-latch":
+      return "这一项请到 Latch 里确认。";
+    case "unknown-option":
+      return "这个选项已不在提问里，请到 Latch 里选。";
+    case "rate-limited":
+      return "回得太快了，请过一分钟再回数字。";
+    case "unavailable":
+      return "刚才没记上，请再回一次数字。";
+    default:
+      return void 0;
+  }
+}
+function settledLine(outcome, label) {
+  switch (outcome) {
+    case "answered-here": {
+      const chosen = oneLine(label, 80);
+      return chosen ? `已选「${chosen}」。` : "已收到选择。";
+    }
+    case "answered-in-latch":
+      return "已在 Latch 里回答。";
+    case "closed":
+    case "expired":
+      return "这个提问已结束。";
+    default:
+      return void 0;
+  }
+}
+function operationId(decisionId, purpose) {
+  return createHash2("sha256").update(JSON.stringify(["lark-decision", decisionId, purpose])).digest("hex").slice(0, 40);
+}
+var originKey = (target) => `${target.route ?? ""}
+${target.message ?? ""}`;
+function codeOf(cause) {
+  return isRecord(cause) && typeof cause.code === "string" && /^[a-z0-9-]{1,64}$/u.test(cause.code) ? `（${cause.code}）` : "";
+}
+var ConversationDecisions = class {
+  deps;
+  origins = /* @__PURE__ */ new Map();
+  shown = /* @__PURE__ */ new Map();
+  /** Conversation key to the one decision there that a number answers: the newest shown. */
+  open = /* @__PURE__ */ new Map();
+  verdicts = /* @__PURE__ */ new Map();
+  constructor(deps) {
+    this.deps = deps;
+  }
+  /** How many shown decisions are remembered. */
+  get size() {
+    return this.shown.size;
+  }
+  /** Before a trigger: the conversation a question of the turn this event starts would belong to. */
+  remember(reply) {
+    if (!reply?.conversation || !reply.sender || !reply.target.route || !reply.target.message) return;
+    put(this.origins, originKey(reply.target), { conversation: reply.conversation.key, group: reply.conversation.kind === "group-mention" }, MAX_ORIGINS);
+  }
+  /** The decision handler: one message, as a reply to the message that started the turn. */
+  async show(offer) {
+    if (!isRecord(offer) || offer.kind !== "question" || typeof offer.decisionId !== "string" || !offer.decisionId || !isRecord(offer.target))
+      return { status: "unavailable" };
+    const now = this.now();
+    const until = typeof offer.expiresAt === "string" ? Date.parse(offer.expiresAt) : NaN;
+    const origin = this.origins.get(originKey(offer.target));
+    const options = list(offer.options).map((option) => isRecord(option) && typeof option.id === "string" ? option.id : "");
+    if (!origin || !(until > now) || options.some((id) => !id) || new Set(options).size !== options.length) return { status: "unavailable" };
+    const text = decisionText(offer, { until: clock(until, now, this.deps.timeZone), group: origin.group });
+    if (!text) return { status: "unavailable" };
+    let sent;
+    try {
+      sent = await this.deps.send({
+        target: offer.target,
+        text,
+        operationId: operationId(offer.decisionId, "shown"),
+        signal: offer.signal,
+        authorize: () => offer.authorize()
+      });
+    } catch {
+      return { status: "unknown" };
+    }
+    if (sent.status !== "sent") return { status: sent.status };
+    this.sweep(this.now());
+    const entry = {
+      decisionId: offer.decisionId,
+      conversation: origin.conversation,
+      options,
+      expiresAt: until,
+      receipt: sent.receipt,
+      shownAt: this.now(),
+      said: /* @__PURE__ */ new Set()
+    };
+    this.shown.delete(entry.decisionId);
+    this.shown.set(entry.decisionId, entry);
+    this.open.set(entry.conversation, entry.decisionId);
+    while (this.shown.size > MAX_SHOWN) this.drop(this.shown.keys().next().value);
+    return { status: "shown", receipt: sent.receipt };
+  }
+  /**
+   * Whether this event was a choice and is therefore not a message for the Agent. `candidates` are the reply sources of
+   * the routes that accepted the event, so a message the route filter drops is never looked at. Both keys handed to the
+   * Host come from this very event.
+   */
+  async take(item, candidates) {
+    const known = this.verdicts.get(item.id);
+    if (known !== void 0) return known;
+    if (!this.open.size) return false;
+    this.sweep(this.now());
+    const arrived = item.receivedAt ? Date.parse(item.receivedAt) : NaN;
+    for (const { reply } of candidates) {
+      const conversation = reply?.conversation?.key;
+      const sender = reply?.sender?.key;
+      const decisionId = conversation ? this.open.get(conversation) : void 0;
+      const entry = decisionId ? this.shown.get(decisionId) : void 0;
+      if (!reply || !conversation || !sender || !entry || !(arrived >= entry.shownAt)) continue;
+      const choice = parseChoice(choiceText(item.event, reply.target.bot) ?? "", entry.options.length);
+      if (choice === void 0) continue;
+      const verdict = await this.report(entry, entry.options[choice - 1], { sender, conversation }, reply.target);
+      put(this.verdicts, item.id, verdict, MAX_VERDICTS);
+      return verdict;
+    }
+    return false;
+  }
+  /** The `settled` callback. It never waits for a `decide()`: the Host may call it before that one returns. */
+  async settled(settlement) {
+    if (!isRecord(settlement) || typeof settlement.decisionId !== "string" || !isRecord(settlement.target)) return;
+    const entry = this.shown.get(settlement.decisionId);
+    this.drop(settlement.decisionId);
+    const over = settlement.outcome === "closed" || settlement.outcome === "expired";
+    if (over && entry?.said.has("expired")) return;
+    const line = settledLine(settlement.outcome, isRecord(settlement.option) ? settlement.option.label : void 0);
+    if (!line) return;
+    const target = settlement.outcome === "answered-here" && entry?.answerTarget ? entry.answerTarget : settlement.target;
+    await this.say(target, line, operationId(settlement.decisionId, "settled"), settlement.signal);
+  }
+  now() {
+    return (this.deps.now ?? Date.now)();
+  }
+  drop(decisionId) {
+    const entry = this.shown.get(decisionId);
+    if (!entry) return;
+    this.shown.delete(decisionId);
+    this.close(entry);
+  }
+  /** Numbers in its conversation stop meaning this decision. */
+  close(entry) {
+    if (this.open.get(entry.conversation) === entry.decisionId) this.open.delete(entry.conversation);
+  }
+  sweep(now) {
+    for (const entry of [...this.shown.values()]) if (entry.expiresAt <= now) this.drop(entry.decisionId);
+  }
+  /** True: the message was a choice and goes no further. False: the Host says this person may not choose here. */
+  async report(entry, optionId, keys, target) {
+    const before = entry.answerTarget;
+    entry.answerTarget = target;
+    let result;
+    try {
+      result = await this.deps.decide({
+        decisionId: entry.decisionId,
+        optionId,
+        sender: { key: keys.sender },
+        conversation: { key: keys.conversation }
+      });
+    } catch (cause) {
+      entry.answerTarget = before;
+      this.deps.log?.(`对话里的选择没有交到 Latch${codeOf(cause)}。`);
+      return true;
+    }
+    if (isRecord(result) && result.status === "accepted") return true;
+    entry.answerTarget = before;
+    const reason = isRecord(result) && result.status === "refused" ? result.reason : void 0;
+    if (reason === "not-allowed") return false;
+    const line = reason ? refusalLine(reason) : void 0;
+    if (!reason || !line) {
+      this.deps.log?.("Latch 对一次对话里的选择给了读不懂的答复。");
+      return true;
+    }
+    if (this.shown.get(entry.decisionId) !== entry) return true;
+    if (reason === "already-answered" || reason === "expired") this.close(entry);
+    if (entry.said.has(reason)) return true;
+    entry.said.add(reason);
+    await this.say(target, line, operationId(entry.decisionId, reason), this.deps.signal);
+    return true;
+  }
+  /** A notice is best effort: whether it arrived changes nothing about the decision. */
+  async say(target, text, id, signal) {
+    try {
+      await this.deps.send({ target, text, operationId: id, signal, authorize() {
+      } });
+    } catch {
+    }
+  }
+};
+async function receive(item, routes, replyOf, decisions) {
+  const matched = matchRoutes(routes, item.profile, item.event);
+  const replies = /* @__PURE__ */ new Map();
+  if (matched.length === 0) return { matched, replies, answered: false };
+  const singleResponder = matched.filter((route) => route.sourceReply).length === 1;
+  for (const route of matched) {
+    if (!route.sourceReply) continue;
+    try {
+      replies.set(route, replyOf(route, singleResponder));
+    } catch {
+    }
+  }
+  const answered = decisions ? await decisions.take(item, matched.map((route) => ({ reply: replies.get(route) }))).catch(() => false) : false;
+  return { matched, replies, answered };
+}
+
+// host/message-format.ts
+var blockMarkup = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:[-*+]|\d{1,9}[.)])[ \t]+|`{3,}|~{3,}|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$|\|?\s*:?-{3,}:?\s*\|)/mu;
+var inlineMarkup = /(`+)[^\n]*?\1|(\*{1,3}|_{1,3}|~~)(?=\S)[^\n]*?\S\2|\[[^\]\n]+\](?:\(|\[)|<https?:\/\//iu;
+var platformMarkup = /!\[|<\s*\/?\s*(?:at|person|img|image|a|button|interactive_container)\b|&(?:lt\b|amp;|#)/iu;
+var nonWebLink = /\]\((?!\s*<?https?:\/\/)|^ {0,3}\[[^\]\n]+\]:(?!\s*<?https?:\/\/)|<(?!https?:\/\/)[a-z][a-z\d+.-]*:/imu;
+function messageBody(text, preference) {
+  if (preference === "literal") {
+    const content2 = { zh_cn: { content: text.split("\n").map((line) => [{ tag: "text", text: line }]) } };
+    return { msg_type: "post", content: JSON.stringify(content2), format: "text" };
+  }
+  const literal = platformMarkup.test(text) || nonWebLink.test(text);
+  const markdown = !literal && (preference === "markdown" || preference === "auto" && (blockMarkup.test(text) || inlineMarkup.test(text)));
+  const post = markdown || literal;
+  const content = post ? { zh_cn: { content: [[{ tag: markdown ? "md" : "text", text }]] } } : { text };
+  return { msg_type: post ? "post" : "text", content: JSON.stringify(content), format: markdown ? "markdown" : "text" };
+}
+function toolMessageBody(text, preference) {
+  const body = messageBody(text, preference);
+  return body.msg_type === "text" ? { flags: ["--text", "-"], input: text } : { flags: ["--msg-type", "post", "--content", "-"], input: body.content.replaceAll("<", "\\u003c") };
+}
+
 // host/source-reply.ts
-var routeHash = (route) => createHash2("sha256").update(JSON.stringify(route)).digest("hex");
+import { createHash as createHash3 } from "node:crypto";
+var routeHash = (route) => createHash3("sha256").update(JSON.stringify(route)).digest("hex");
 var succeeded = (res) => res.code === 0 && res.signal === null && !res.timedOut;
-function sourceReply(item, route, conversationReplies = false, conversationDefaults = false) {
+function senderKey(account, senderId) {
+  return createHash3("sha256").update(JSON.stringify(["lark-sender", account.appId, senderId])).digest("hex");
+}
+function sourceReply(item, route, conversationReplies = false, conversationDefaults = false, conversationDecisions = false) {
   const { account, event } = item;
   if (!account || !validOpenId(account.botOpenId) || !validChatId(event.chatId) || !validMessageId(event.messageId)) return void 0;
+  const person = event.verifiedAudience && event.senderType === "user" && validOpenId(event.senderId) && event.senderId !== account.botOpenId;
   const kind = event.chatType === "p2p" ? "private" : event.chatType === "group" && event.mentions.some((mention) => mention.id === account.botOpenId) ? "group-mention" : void 0;
-  const canRemember = conversationReplies && kind && event.verifiedAudience && event.senderType === "user" && validOpenId(event.senderId) && event.senderId !== account.botOpenId;
+  const canRemember = conversationReplies && kind && person;
   const arrival = item.receivedAt ? Date.parse(item.receivedAt) : NaN;
   const reliableTime = Number.isFinite(arrival) && Number.isSafeInteger(event.createdAt);
   const routeRevision = routeHash(route);
@@ -523,7 +812,7 @@ function sourceReply(item, route, conversationReplies = false, conversationDefau
     ...canRemember && reliableTime ? { receivedAt: new Date(Math.min(arrival, event.createdAt)).toISOString() } : {},
     ...canRemember ? { conversation: {
       kind,
-      key: createHash2("sha256").update(JSON.stringify([
+      key: createHash3("sha256").update(JSON.stringify([
         routeRevision,
         account.profile,
         account.appId,
@@ -532,6 +821,10 @@ function sourceReply(item, route, conversationReplies = false, conversationDefau
         event.chatId,
         kind === "private" ? event.senderId : null
       ])).digest("hex")
+    } } : {},
+    ...conversationDecisions && person ? { sender: {
+      key: senderKey(account, event.senderId),
+      ...event.senderName ? { name: event.senderName } : {}
     } } : {},
     account: `${account.profile}（机器人）`,
     destination: `${event.chatType === "group" ? "群聊" : "私聊"} · ${event.chatId}`,
@@ -548,10 +841,10 @@ function sourceReply(item, route, conversationReplies = false, conversationDefau
     }
   };
 }
-async function sendSourceReply({ target, text, operationId, signal, authorize }, currentRoute, invoke) {
+async function sendSourceReply({ target, text, operationId: operationId2, signal, authorize }, currentRoute, invoke, format = "auto") {
   const route = currentRoute();
   const matchesRoute = (now) => now?.enabled && now.sourceReply === true && now.id === target.route && routeHash(now) === target.routeHash;
-  if (!route || !matchesRoute(route) || !validMessageId(target.message) || !validChatId(target.chat) || !validOpenId(target.bot) || !text.trim() || text.length > 4e3 || signal.aborted || !/^[A-Za-z0-9_-]{1,50}$/u.test(operationId)) return { status: "unavailable" };
+  if (!route || !matchesRoute(route) || !validMessageId(target.message) || !validChatId(target.chat) || !validOpenId(target.bot) || !text.trim() || text.length > 4e3 || signal.aborted || !/^[A-Za-z0-9_-]{1,50}$/u.test(operationId2)) return { status: "unavailable" };
   try {
     const profiles = await invoke(["profile", "list"], { signal });
     const current = succeeded(profiles) && resolveReplyProfile(profiles.stdout, route.profile);
@@ -565,8 +858,8 @@ async function sendSourceReply({ target, text, operationId, signal, authorize },
     return { status: "unavailable" };
   }
   try {
-    const { msg_type, content, format } = messageBody(text, "auto");
-    const data = { msg_type, content, uuid: operationId, ...target.thread === "true" ? { reply_in_thread: true } : {} };
+    const { msg_type, content, format: sentAs } = messageBody(text, format);
+    const data = { msg_type, content, uuid: operationId2, ...target.thread === "true" ? { reply_in_thread: true } : {} };
     const result = await invoke([
       ...profileArgs(target.app),
       "api",
@@ -583,7 +876,7 @@ async function sendSourceReply({ target, text, operationId, signal, authorize },
       const response = JSON.parse(result.stdout);
       const receipt = response?.data?.message_id;
       if (response?.ok === true && typeof receipt === "string" && validMessageId(receipt) && receipt !== target.message && response.data?.chat_id === target.chat) {
-        return { status: "sent", receipt, format };
+        return { status: "sent", receipt, format: sentAs };
       }
     }
   } catch {
@@ -746,22 +1039,33 @@ var host_default = defineHostModule({
     const sourceReplySupport = typeof context.agents?.registerReplyHandler === "function";
     const conversationReplies = context.agents?.conversationReplies === true && context.agents?.conversationReplyTiming === true;
     const larkConversationDefaults = conversationReplies && sourceReplySupport && context.agents?.larkConversationDefaults === true;
+    const conversationDecisions = sourceReplySupport && context.agents?.conversationDecisions === true;
     const routes = resolveRoutes((key) => context.settings.get(key), larkConversationDefaults);
     const enabledRoutes = routes.filter((route) => route.enabled);
     const bridgeTargets = buildBridgeTargets(enabledRoutes.filter((route) => !route.sourceReply || sourceReplySupport));
     const legacyProfile = validProfile(context.settings.get("profile"));
     const routeProfiles = [...new Set(routes.map((route) => route.profile).filter((p) => Boolean(p)))];
     const defaultToolProfile = legacyProfile ?? (routeProfiles.length === 1 && routes.every((r) => r.profile === routeProfiles[0]) ? routeProfiles[0] : void 0);
-    context.agents?.registerReplyHandler?.((input) => sendSourceReply(
+    const deliver = (input, format) => sendSourceReply(
       input,
       () => context.settings.get("inboundEnabled") === true ? resolveRoutes((key) => context.settings.get(key), larkConversationDefaults).find((route) => route.id === input.target.route) : void 0,
-      (args, options) => runLark((name) => context.findCommand(name), home, void 0, args, options)
-    ), { outboundTools: ["lark_reply_message", "lark_send_message"] });
+      (args, options) => runLark((name) => context.findCommand(name), home, void 0, args, options),
+      format
+    );
+    context.agents?.registerReplyHandler?.((input) => deliver(input), { outboundTools: ["lark_reply_message", "lark_send_message"] });
     let lastTrigger;
     let configSynced = false;
     const deliveredKeys = /* @__PURE__ */ new Set();
     const deliveredOrder = [];
     const controller = new AbortController();
+    const agents = context.agents;
+    const decisions = conversationDecisions && agents && typeof agents.registerDecisionHandler === "function" && typeof agents.decide === "function" ? new ConversationDecisions({
+      decide: (input) => agents.decide(input),
+      send: (input) => deliver(input, "literal"),
+      signal: controller.signal,
+      log: (text) => console.warn(`[lark] ${text}`)
+    }) : void 0;
+    if (decisions) agents.registerDecisionHandler((offer) => decisions.show(offer), { settled: (settlement) => decisions.settled(settlement) });
     function rememberDelivered(key) {
       if (deliveredKeys.has(key)) return;
       deliveredKeys.add(key);
@@ -798,12 +1102,22 @@ var host_default = defineHostModule({
         if (controller.signal.aborted) break;
         if (!item || typeof item.id !== "string" || !item.event) continue;
         const ack = { ids: [item.id], ...item.leaseId ? { leaseId: item.leaseId } : {} };
-        const matched = matchRoutes(enabledRoutes, item.profile, item.event);
-        if (matched.length === 0) {
+        const { matched, replies, answered } = await receive(
+          item,
+          enabledRoutes,
+          (route, singleResponder) => sourceReply(
+            item,
+            route,
+            conversationReplies && (!larkConversationDefaults || singleResponder),
+            larkConversationDefaults,
+            conversationDecisions
+          ),
+          decisions
+        );
+        if (matched.length === 0 || answered) {
           await bridgeJson(conn, "POST", "/events/ack", ack, controller.signal).catch(() => void 0);
           continue;
         }
-        const singleResponder = matched.filter((route) => route.sourceReply).length === 1;
         let anyRetryable = false;
         for (const route of matched) {
           if (controller.signal.aborted) break;
@@ -811,8 +1125,9 @@ var host_default = defineHostModule({
           if (deliveredKeys.has(deliveryKey)) continue;
           try {
             if (route.sourceReply && !sourceReplySupport) throw new Error("此路由需要支持原消息回复的 Host，请更新 Latch。");
-            const reply = route.sourceReply ? sourceReply(item, route, conversationReplies && (!larkConversationDefaults || singleResponder), larkConversationDefaults) : void 0;
+            const reply = replies.get(route);
             if (route.sourceReply && !reply) throw new Error("无法核实接收消息的机器人身份，请检查档案并重连。");
+            decisions?.remember(reply);
             const result = await context.agents.trigger({
               requestId: buildRequestId(item.event.messageId, route.id),
               agentId: route.agentId,
@@ -904,7 +1219,7 @@ var host_default = defineHostModule({
           inflightInspection = { key: cacheKey, promise };
           return promise;
         };
-        const [{ cli, profiles }, agents] = await Promise.all([
+        const [{ cli, profiles }, agents2] = await Promise.all([
           readCli(),
           context.agents ? context.agents.list().catch(() => []) : Promise.resolve([])
         ]);
@@ -925,7 +1240,8 @@ var host_default = defineHostModule({
           sourceReplySupport,
           ...conversationReplies ? { conversationReplies: true } : {},
           ...larkConversationDefaults ? { larkConversationDefaults: true } : {},
-          agents,
+          ...decisions ? { conversationDecisions: true } : {},
+          agents: agents2,
           ...lastTrigger ? { lastTrigger } : {}
         };
       }
