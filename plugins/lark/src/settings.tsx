@@ -86,6 +86,7 @@ interface LarkStatus {
   }
   conversationReplies?: true
   larkConversationDefaults?: true
+  conversationDecisions?: true
   sourceReplySupport?: boolean
   triggerSupport: boolean
   agents: AgentTarget[]
@@ -193,6 +194,7 @@ const PREVIEW_STATUS: LarkStatus = {
   sourceReplySupport: true,
   conversationReplies: true,
   larkConversationDefaults: true,
+  conversationDecisions: true,
   agents: [
     {
       id: 'agt_preview_chief',
@@ -1763,6 +1765,7 @@ function Settings({ latch, ui }: PageProps) {
           )}
           {routes.length > 0 && <p className="lk-section-desc">{bridgeSummary}</p>}
           {readyAccount && !status.larkConversationDefaults && <p className="lk-step-desc">{status.sourceReplySupport ? '当前连接的回复将在 Latch 中提交审阅。' : '此版本的 Latch 仅支持接收来信。'}</p>}
+          {routes.length > 0 && status.conversationDecisions && <p className="lk-step-desc">你在 Latch 里允许后，对方可以在飞书对话里回复数字，回答 Agent 的单选提问。</p>}
           {!inboundEnabled && <ui.Button size="sm" variant="outline" disabled={preview || saving}
             onClick={() => void savePatch({inboundEnabled:true})}>恢复接收</ui.Button>}
         </section>
