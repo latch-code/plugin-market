@@ -5,7 +5,18 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { createTestContext } from '@latch-code/plugin-sdk/testing'
 import plugin, { type LarkStatusView, type RuntimeAgentBridge, type RuntimeServiceConnection } from '../host/host.ts'
+import { LarkFeedbackManager, normalizeReactionMode, type RuntimeFeedbackEvent } from '../host/feedback.ts'
 import { sendSourceReply, sourceReply, type SourceReplyInput, type SourceReplyResult } from '../host/source-reply.ts'
+import {
+  buildCardReplyPayload,
+  buildStreamCloseSettingsPayload,
+  buildStreamContentPayload,
+  buildStreamingCardData,
+  canRenderInCardKit,
+  classifyLarkApiError,
+  compactCardSummary,
+  type LarkInvoke,
+} from '../host/streaming-card.ts'
 import { authorized, EventQueue, parseBridgeArgs, startBridge } from '../service/bridge.ts'
 import {
   buildBridgeTargets,
@@ -914,5 +925,530 @@ if (args[0] === 'event' && args[1] === 'consume') {
       await bridge.close()
       await rm(scratch, { recursive: true, force: true })
     }
+  })
+})
+
+describe('Lark bridge long-polling & feedback lifecycle (Typing -> DONE + CardKit 2.0)', () => {
+  it('wakes EventQueue.waitForReady immediately on push and when thread ack unblocks queued sibling', async () => {
+    const queue = new EventQueue()
+    const event = (id: string) => ({
+      messageId: id,
+      chatId: 'oc_lp_chat',
+      chatType: 'p2p' as const,
+      senderId: 'ou_user_1',
+      senderType: 'user' as const,
+      messageType: 'text',
+      content: `msg ${id}`,
+      mentions: [],
+    })
+
+    const started = Date.now()
+    const waiting = queue.waitForReady(5_000)
+    setTimeout(() => {
+      queue.push(event('om_lp_1'), 'p2p')
+    }, 25)
+    await waiting
+    assert.ok(Date.now() - started < 1_000, 'should wake promptly when event arrives')
+
+    // Enqueue second event on same thread; pull holds only the first while leased.
+    queue.push(event('om_lp_2'), 'p2p')
+    const first = queue.pull(4, true)
+    assert.equal(first.length, 1)
+    assert.equal(first[0]?.event.messageId, 'om_lp_1')
+
+    const ackWakeStart = Date.now()
+    const waitingForSecond = queue.waitForReady(5_000)
+    setTimeout(() => {
+      queue.ack([first[0]!.id], false, first[0]!.leaseId)
+    }, 25)
+    await waitingForSecond
+    assert.ok(Date.now() - ackWakeStart < 1_000, 'should wake promptly when thread ack unblocks next message')
+    const second = queue.pull(4, true)
+    assert.equal(second.length, 1)
+    assert.equal(second[0]?.event.messageId, 'om_lp_2')
+  })
+
+  it('supports long-polling POST /events/pull waitMs and shuts down cleanly while a pull is waiting', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'latch-lark-lp-'))
+    const fakeCli = join(scratch, 'lark-cli')
+    await writeFile(
+      fakeCli,
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === 'auth' && args[1] === 'status') {
+  console.log(JSON.stringify({ brand: 'feishu', identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+}
+if (args[0] === 'event' && args[1] === 'consume' && args.includes('--dry-run')) { process.exit(1); }
+if (args[0] === 'event' && args[1] === 'consume') {
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  process.stderr.write('[event] ready event_key=im.message.receive_v1\\n');
+  setTimeout(() => {}, 60000);
+}
+`,
+      { mode: 0o755 },
+    )
+    await chmod(fakeCli, 0o755)
+    const token = 'lst1.longpoll-token'
+    const bridge = await startBridge(
+      { port: 0, tokenFile: join(scratch, 'unused'), enabled: true, scope: 'p2p', managed: true },
+      { token, command: fakeCli, home: scratch },
+    )
+    try {
+      const pullPromise = fetch(`http://127.0.0.1:${bridge.port}/events/pull`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ limit: 4, leaseIds: true, waitMs: 10_000 }),
+      }).then(res => res.json() as Promise<{ events: unknown[] }>)
+
+      await new Promise(resolve => setTimeout(resolve, 40))
+      const closeStart = Date.now()
+      await bridge.close()
+      const body = await pullPromise
+      assert.deepEqual(body.events, [])
+      assert.ok(Date.now() - closeStart < 1_500, 'bridge.close must unblock pending long-poll requests immediately')
+    } finally {
+      await rm(scratch, { recursive: true, force: true })
+    }
+  })
+
+  it('builds valid CardKit 2.0 payloads, classifies API errors, and guards platform markup', () => {
+    const created = buildStreamingCardData('正在思考…', '# 标题\n正文内容')
+    assert.equal(created.type, 'card_json')
+    const parsed = JSON.parse(created.data) as {
+      schema: string
+      config: { streaming_mode: boolean; summary: { content: string } }
+      body: { elements: Array<{ tag: string; element_id: string; content: string }> }
+    }
+    assert.equal(parsed.schema, '2.0')
+    assert.equal(parsed.config.streaming_mode, true)
+    assert.equal(parsed.config.summary.content, '标题 正文内容')
+    assert.equal(parsed.body.elements[0]?.element_id, 'stream_body')
+
+    const reply = buildCardReplyPayload('7355397766132', 'op_1', true)
+    assert.equal(reply.msg_type, 'interactive')
+    assert.equal(reply.reply_in_thread, true)
+    assert.deepEqual(JSON.parse(reply.content), { type: 'card', data: { card_id: '7355397766132' } })
+
+    assert.deepEqual(buildStreamContentPayload('Hello', 2, 'u2'), { content: 'Hello', sequence: 2, uuid: 'u2' })
+    const close = buildStreamCloseSettingsPayload('Final reply text', 3, 'u3')
+    assert.equal(close.sequence, 3)
+    const closeCfg = JSON.parse(close.settings) as { config: { streaming_mode: boolean; summary: { content: string } } }
+    assert.equal(closeCfg.config.streaming_mode, false)
+    assert.equal(closeCfg.config.summary.content, 'Final reply text')
+
+    assert.equal(compactCardSummary('```ts\nconst a = 1\n```', '默认').includes('```'), false)
+    assert.equal(canRenderInCardKit('普通 **Markdown** 回复'), true)
+    assert.equal(canRenderInCardKit('不要解析 <at user_id="ou_1">某人</at>'), false)
+
+    assert.equal(
+      classifyLarkApiError({ code: 1, signal: null, timedOut: false, stdout: JSON.stringify({ code: 99991672, msg: 'cardkit:card:write' }) }),
+      'scope-missing',
+    )
+    assert.equal(
+      classifyLarkApiError({ code: 1, signal: null, timedOut: false, stdout: JSON.stringify({ code: 99991429, msg: 'too many requests' }) }),
+      'rate-limited',
+    )
+    assert.equal(normalizeReactionMode('typing-only'), 'typing-only')
+    assert.equal(normalizeReactionMode('off'), 'off')
+    assert.equal(normalizeReactionMode('anything-else'), 'typing-done')
+  })
+
+  it('serializes Typing -> DONE reaction swap even on fast turns, skips DONE on non-reply, and respects modes & circuit breakers', async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = []
+    let delayFirstTyping: (() => void) | undefined
+    const invoke: LarkInvoke = async (args, options) => {
+      const apiAt = args.indexOf('api')
+      const method = args[apiAt + 1] ?? ''
+      const path = args[apiAt + 2] ?? ''
+      const body = options.input ? (JSON.parse(options.input) as unknown) : undefined
+      calls.push({ method, path, body })
+      if (method === 'POST' && path.endsWith('/reactions')) {
+        const emoji = (body as { reaction_type?: { emoji_type?: string } })?.reaction_type?.emoji_type
+        if (emoji === 'Typing' && !delayFirstTyping) {
+          await new Promise<void>(resolve => {
+            delayFirstTyping = resolve
+          })
+        }
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: { reaction_id: `rx_${calls.length}` } }) }
+      }
+      return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: {} }) }
+    }
+
+    const target = { app: 'cli_bot_01', bot: 'ou_bot_01', chat: 'oc_chat_01', message: 'om_msg_01', route: 'r1', routeHash: 'h', profile: 'p' }
+    const manager = new LarkFeedbackManager({
+      reactionMode: 'typing-done',
+      streamingCards: false,
+      conversationFeedbackSupport: true,
+      invoke,
+    })
+
+    // Start accepted (Typing POST stays pending) then immediately trigger settled(replied) to verify zero race.
+    const acceptPromise = manager.handle({
+      turnId: 'turn-1',
+      target,
+      phase: 'accepted',
+      directReply: true,
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const settlePromise = manager.handle({
+      turnId: 'turn-1',
+      target,
+      phase: 'settled',
+      directReply: true,
+      outcome: 'replied',
+      receipt: 'om_reply_01',
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    delayFirstTyping!()
+    await Promise.all([acceptPromise, settlePromise])
+
+    assert.equal(calls.length, 3)
+    assert.deepEqual(calls[0], {
+      method: 'POST',
+      path: '/open-apis/im/v1/messages/om_msg_01/reactions',
+      body: { reaction_type: { emoji_type: 'Typing' } },
+    })
+    assert.deepEqual(calls[1], {
+      method: 'DELETE',
+      path: '/open-apis/im/v1/messages/om_msg_01/reactions/rx_1',
+      body: undefined,
+    })
+    assert.deepEqual(calls[2], {
+      method: 'POST',
+      path: '/open-apis/im/v1/messages/om_msg_01/reactions',
+      body: { reaction_type: { emoji_type: 'DONE' } },
+    })
+
+    // Review-pending removes Typing without adding DONE; later human approval adds DONE via onReplyDelivered.
+    calls.length = 0
+    await manager.handle({
+      turnId: 'turn-2',
+      target: { ...target, message: 'om_msg_02' },
+      phase: 'accepted',
+      directReply: false,
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    await manager.handle({
+      turnId: 'turn-2',
+      target: { ...target, message: 'om_msg_02' },
+      phase: 'settled',
+      directReply: false,
+      outcome: 'review-pending',
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1]?.method, 'DELETE')
+    await manager.onReplyDelivered('turn-2', { ...target, message: 'om_msg_02' })
+    assert.equal(calls.length, 3)
+    assert.deepEqual(calls[2]?.body, { reaction_type: { emoji_type: 'DONE' } })
+    await manager.dispose()
+
+    // Missing scope trips circuit breaker and surfaces diagnostics.
+    let scopeAttempts = 0
+    const scopeBroken = new LarkFeedbackManager({
+      reactionMode: 'typing-done',
+      streamingCards: false,
+      conversationFeedbackSupport: true,
+      invoke: async () => {
+        scopeAttempts++
+        return { code: 1, signal: null, timedOut: false, stdout: JSON.stringify({ code: 99991672, msg: 'im:message.reactions:write_only' }) }
+      },
+    })
+    await scopeBroken.handle({
+      turnId: 'turn-scope-1',
+      target,
+      phase: 'accepted',
+      directReply: true,
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    await scopeBroken.handle({
+      turnId: 'turn-scope-2',
+      target: { ...target, message: 'om_msg_03' },
+      phase: 'accepted',
+      directReply: true,
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    assert.equal(scopeAttempts, 1, 'circuit breaker must stop retrying after missing scope')
+    assert.equal(scopeBroken.diagnostics().reactionScopeMissing, true)
+    await scopeBroken.dispose()
+  })
+
+  it('streams CardKit 2.0 card in direct mode, finalizes in-place in sendSourceReply with zero duplicate reply, and falls back when scope missing', async () => {
+    const route: LarkRoute = {
+      id: 'r_stream',
+      enabled: true,
+      profile: 'feishu-chief',
+      agentId: AGENT_1,
+      sourceReply: true,
+      scope: 'mentions',
+    }
+    const bound = sourceReply(
+      {
+        id: 'feishu-chief:om_src_stream',
+        profile: 'feishu-chief',
+        receivedAt: '2026-12-21T10:00:00.000Z',
+        account: { profile: 'feishu-chief', appId: 'cli_stream_app', botOpenId: 'ou_stream_bot' },
+        event: {
+          messageId: 'om_src_stream',
+          chatId: 'oc_stream_chat',
+          chatType: 'group',
+          senderId: 'ou_sender_1',
+          senderType: 'user',
+          verifiedAudience: true,
+          messageType: 'text',
+          content: '对比下 Latch',
+          threadId: 'omt_topic_1',
+          mentions: [{ id: 'ou_stream_bot', key: '@_user_1', name: 'Latch' }],
+          createdAt: Date.parse('2026-12-21T10:00:00.000Z'),
+        },
+      },
+      route,
+      true,
+      true,
+    )!
+
+    const log: Array<{ method: string; path: string; body?: Record<string, unknown> }> = []
+    let cardReplyCount = 0
+    const invoke: LarkInvoke = async (args, options) => {
+      if (args[0] === 'profile' && args[1] === 'list') {
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify([{ name: 'feishu-chief', appId: 'cli_stream_app', active: true }]) }
+      }
+      const apiAt = args.indexOf('api')
+      const method = args[apiAt + 1] ?? ''
+      const path = args[apiAt + 2] ?? ''
+      const body = options.input ? (JSON.parse(options.input) as Record<string, unknown>) : undefined
+      log.push({ method, path, body })
+      if (method === 'GET' && path === '/open-apis/bot/v3/info') {
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: { bot: { open_id: 'ou_stream_bot' } } }) }
+      }
+      if (method === 'POST' && path === '/open-apis/cardkit/v1/cards') {
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: { card_id: 'card_live_1' } }) }
+      }
+      if (method === 'POST' && path === '/open-apis/im/v1/messages/om_src_stream/reply') {
+        cardReplyCount++
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: JSON.stringify({ ok: true, data: { message_id: `om_card_reply_${cardReplyCount}`, chat_id: 'oc_stream_chat' } }),
+        }
+      }
+      if (method === 'POST' && path.endsWith('/reactions')) {
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: { reaction_id: 'rx_stream_1' } }) }
+      }
+      return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: {} }) }
+    }
+
+    const feedback = new LarkFeedbackManager({
+      reactionMode: 'typing-done',
+      streamingCards: true,
+      conversationFeedbackSupport: true,
+      cardOpenDelayMs: 5_000,
+      cardStreamThrottleMs: 10,
+      invoke,
+    })
+
+    // 1. Accepted + streaming opens CardKit card immediately in thread.
+    await feedback.handle({
+      turnId: 'turn-stream-1',
+      target: bound.target,
+      phase: 'accepted',
+      directReply: true,
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    await feedback.handle({
+      turnId: 'turn-stream-1',
+      target: bound.target,
+      phase: 'streaming',
+      directReply: true,
+      text: '第一段对比内容',
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    // 2. Second streaming delta updates element content with sequence = 1.
+    await feedback.handle({
+      turnId: 'turn-stream-1',
+      target: bound.target,
+      phase: 'streaming',
+      directReply: true,
+      text: '第一段对比内容\n第二段补充',
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    // 3. Final sendSourceReply finalizes THE SAME card in-place (zero second reply POST!).
+    const delivered = await sendSourceReply(
+      {
+        target: bound.target,
+        text: '第一段对比内容\n第二段补充\n最终结论',
+        operationId: 'op_stream_final',
+        turnId: 'turn-stream-1',
+        signal: AbortSignal.timeout(5_000),
+        authorize: () => {},
+      },
+      () => route,
+      invoke,
+      'auto',
+      {
+        finalizeCard: (turnId, text, signal, authorize) => feedback.finalizeReplyCard(turnId, text, signal, authorize),
+        onDelivered: (turnId, target) => feedback.onReplyDelivered(turnId, target),
+      },
+    )
+    assert.deepEqual(delivered, { status: 'sent', receipt: 'om_card_reply_1', format: 'markdown' })
+    assert.equal(cardReplyCount, 1, 'must NEVER send a duplicate message when finalizing an open streaming card')
+
+    const sequences = log
+      .filter(entry => entry.path.includes('/cardkit/v1/cards/card_live_1/'))
+      .map(entry => Number(entry.body?.sequence))
+    assert.ok(sequences.length >= 2)
+    for (let i = 1; i < sequences.length; i++) {
+      assert.ok(sequences[i]! > sequences[i - 1]!, `CardKit sequence must be strictly increasing: ${JSON.stringify(sequences)}`)
+    }
+    const closePatch = log.find(entry => entry.method === 'PATCH' && entry.path === '/open-apis/cardkit/v1/cards/card_live_1/settings')
+    assert.ok(closePatch, 'must close streaming_mode via PATCH settings')
+    const closeSettings = JSON.parse(String(closePatch.body?.settings)) as { config: { streaming_mode: boolean } }
+    assert.equal(closeSettings.config.streaming_mode, false)
+
+    // Allow async onDelivered reaction swap to settle.
+    await new Promise(resolve => setTimeout(resolve, 40))
+    assert.ok(
+      log.some(entry => entry.method === 'DELETE' && entry.path.includes('/reactions/rx_stream_1')),
+      'must delete Typing reaction upon delivery',
+    )
+    assert.ok(
+      log.some(
+        entry =>
+          entry.method === 'POST'
+          && entry.path.endsWith('/reactions')
+          && (entry.body?.reaction_type as { emoji_type?: string } | undefined)?.emoji_type === 'DONE',
+      ),
+      'must post DONE reaction upon delivery',
+    )
+    await feedback.dispose()
+
+    // 4. Missing cardkit:card:write falls back cleanly to standard message reply.
+    let standardReplySent = false
+    const fallbackInvoke: LarkInvoke = async (args, options) => {
+      if (args[0] === 'profile' && args[1] === 'list') {
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify([{ name: 'feishu-chief', appId: 'cli_stream_app', active: true }]) }
+      }
+      const apiAt = args.indexOf('api')
+      const method = args[apiAt + 1] ?? ''
+      const path = args[apiAt + 2] ?? ''
+      if (method === 'GET' && path === '/open-apis/bot/v3/info') {
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: { bot: { open_id: 'ou_stream_bot' } } }) }
+      }
+      if (path.includes('/cardkit/')) {
+        return { code: 1, signal: null, timedOut: false, stdout: JSON.stringify({ code: 99991672, msg: 'cardkit:card:write missing' }) }
+      }
+      if (method === 'POST' && path === '/open-apis/im/v1/messages/om_src_stream/reply') {
+        standardReplySent = true
+        const parsed = JSON.parse(options.input ?? '{}') as { msg_type?: string }
+        assert.notEqual(parsed.msg_type, 'interactive')
+        return {
+          code: 0,
+          signal: null,
+          timedOut: false,
+          stdout: JSON.stringify({ ok: true, data: { message_id: 'om_std_fallback_1', chat_id: 'oc_stream_chat' } }),
+        }
+      }
+      return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: {} }) }
+    }
+    const fallbackFeedback = new LarkFeedbackManager({
+      reactionMode: 'off',
+      streamingCards: true,
+      conversationFeedbackSupport: true,
+      invoke: fallbackInvoke,
+    })
+    await fallbackFeedback.handle({
+      turnId: 'turn-fallback-1',
+      target: bound.target,
+      phase: 'streaming',
+      directReply: true,
+      text: '部分内容',
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(fallbackFeedback.diagnostics().cardkitScopeMissing, true)
+
+    const fallbackResult = await sendSourceReply(
+      {
+        target: bound.target,
+        text: '最终普通回复',
+        operationId: 'op_fallback_1',
+        turnId: 'turn-fallback-1',
+        signal: AbortSignal.timeout(5_000),
+        authorize: () => {},
+      },
+      () => route,
+      fallbackInvoke,
+      'auto',
+      {
+        finalizeCard: (turnId, text, signal, authorize) => fallbackFeedback.finalizeReplyCard(turnId, text, signal, authorize),
+      },
+    )
+    assert.equal(standardReplySent, true)
+    assert.deepEqual(fallbackResult, { status: 'sent', receipt: 'om_std_fallback_1', format: 'text' })
+    await fallbackFeedback.dispose()
+
+    // 5. Delayed thinking-only card is recalled cleanly when turn fails/cancels without replying.
+    const recallCalls: string[] = []
+    const recallInvoke: LarkInvoke = async args => {
+      const apiAt = args.indexOf('api')
+      const method = args[apiAt + 1] ?? ''
+      const path = args[apiAt + 2] ?? ''
+      recallCalls.push(`${method} ${path}`)
+      if (method === 'POST' && path === '/open-apis/cardkit/v1/cards') {
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: { card_id: 'card_think_1' } }) }
+      }
+      if (method === 'POST' && path === '/open-apis/im/v1/messages/om_src_stream/reply') {
+        return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: { message_id: 'om_think_msg_1', chat_id: 'oc_stream_chat' } }) }
+      }
+      return { code: 0, signal: null, timedOut: false, stdout: JSON.stringify({ ok: true, data: {} }) }
+    }
+    const recallFeedback = new LarkFeedbackManager({
+      reactionMode: 'off',
+      streamingCards: true,
+      conversationFeedbackSupport: true,
+      cardOpenDelayMs: 25,
+      invoke: recallInvoke,
+    })
+    await recallFeedback.handle({
+      turnId: 'turn-recall-1',
+      target: bound.target,
+      phase: 'accepted',
+      directReply: true,
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    await recallFeedback.handle({
+      turnId: 'turn-recall-1',
+      target: bound.target,
+      phase: 'settled',
+      directReply: true,
+      outcome: 'failed',
+      signal: AbortSignal.timeout(5_000),
+      authorize: () => {},
+    })
+    assert.ok(
+      recallCalls.includes('DELETE /open-apis/im/v1/messages/om_think_msg_1'),
+      `expected thinking card recall, saw: ${JSON.stringify(recallCalls)}`,
+    )
+    await recallFeedback.dispose()
   })
 })

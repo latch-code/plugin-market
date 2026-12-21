@@ -45,6 +45,7 @@ const MAX_SEEN = 4096
 const MAX_LINE_BYTES = 512 * 1024
 const MAX_STDERR_LINE_BYTES = 64 * 1024
 const BODY_LIMIT = 64 * 1024
+const MAX_PULL_WAIT_MS = 25_000
 const STATUS_TIMEOUT_MS = 15_000
 const READY_TIMEOUT_MS = 30_000
 const LOGIN_RETRY_MS = 30_000
@@ -192,6 +193,7 @@ export class EventQueue {
   // Pending and leased entries stay in arrival order and remain deduplicated until acknowledged.
   private readonly entries = new Map<string, QueueEntry>()
   private readonly settled = new Set<string>()
+  private readonly waiters = new Set<() => void>()
   private readonly now: () => number
   received = 0
   filtered = 0
@@ -206,6 +208,63 @@ export class EventQueue {
   private remember(id: string): void {
     this.settled.add(id)
     if (this.settled.size > MAX_SEEN) this.settled.delete(this.settled.values().next().value!)
+  }
+
+  private notifyWaiters(): void {
+    if (!this.waiters.size) return
+    for (const wake of [...this.waiters]) wake()
+  }
+
+  private hasReady(now = this.now()): boolean {
+    const threads = new Set<string>()
+    for (const entry of this.entries.values()) {
+      if (threads.has(entry.thread)) continue
+      threads.add(entry.thread)
+      if (entry.retryAt <= now && (!entry.lease || entry.lease.until <= now)) return true
+    }
+    return false
+  }
+
+  private nextReadyDelayMs(now = this.now()): number | undefined {
+    let soonest: number | undefined
+    const threads = new Set<string>()
+    for (const entry of this.entries.values()) {
+      if (threads.has(entry.thread)) continue
+      threads.add(entry.thread)
+      const due = Math.max(entry.retryAt, entry.lease?.until ?? 0)
+      if (due <= now) return 0
+      const delta = due - now
+      if (soonest === undefined || delta < soonest) soonest = delta
+    }
+    return soonest
+  }
+
+  /** Wait until at least one pullable event arrives, a retry/lease expires, `waitMs` elapses, or `signal` aborts. */
+  waitForReady(waitMs: number, signal?: AbortSignal): Promise<void> {
+    const bounded = Math.max(0, Math.min(Math.floor(waitMs), MAX_PULL_WAIT_MS))
+    if (bounded <= 0 || signal?.aborted || this.hasReady()) return Promise.resolve()
+    const nextDue = this.nextReadyDelayMs()
+    const timeoutMs = nextDue !== undefined ? Math.min(bounded, Math.max(1, nextDue)) : bounded
+    return new Promise<void>(resolve => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const done = () => {
+        if (settled) return
+        settled = true
+        this.waiters.delete(done)
+        if (timer) clearTimeout(timer)
+        signal?.removeEventListener('abort', done)
+        resolve()
+      }
+      this.waiters.add(done)
+      timer = setTimeout(done, timeoutMs)
+      signal?.addEventListener('abort', done, { once: true })
+    })
+  }
+
+  /** Wake all pending long-poll waiters during shutdown so HTTP connections close promptly. */
+  closeWaiters(): void {
+    this.notifyWaiters()
   }
 
   push(
@@ -234,6 +293,7 @@ export class EventQueue {
     const item = { id, receivedAt, ...(cleanProfile ? { profile: cleanProfile } : {}), event: normalized, ...(account ? { account } : {}) }
     this.entries.set(id, { item, thread: buildThreadKey(normalized, cleanProfile), retryAt: 0, retries: 0 })
     this.lastEventAt = receivedAt
+    this.notifyWaiters()
     return 'enqueued'
   }
 
@@ -271,6 +331,8 @@ export class EventQueue {
       }
       count++
     }
+    // Acknowledging a thread's active event may unblock the next queued message in the same thread immediately.
+    if (count > 0 && this.hasReady(now)) this.notifyWaiters()
     return count
   }
 
@@ -740,15 +802,37 @@ export async function startBridge(
     }
     if (request.method === 'POST' && url.pathname === '/events/pull') {
       void readJsonBody(request)
-        .then(body => {
+        .then(async body => {
           const limit =
             body && typeof body === 'object' && typeof (body as { limit?: unknown }).limit === 'number'
               ? (body as { limit: number }).limit
               : 8
           const leaseIds = Boolean(body && typeof body === 'object' && (body as { leaseIds?: unknown }).leaseIds === true)
-          sendJson(response, 200, { events: queue.pull(limit, leaseIds) })
+          const rawWait =
+            body && typeof body === 'object' && typeof (body as { waitMs?: unknown }).waitMs === 'number'
+              ? (body as { waitMs: number }).waitMs
+              : 0
+          const waitMs = Number.isFinite(rawWait) ? Math.max(0, Math.min(Math.floor(rawWait), MAX_PULL_WAIT_MS)) : 0
+          let events = queue.pull(limit, leaseIds)
+          if (events.length === 0 && waitMs > 0 && !closing) {
+            const abort = new AbortController()
+            const cancel = () => abort.abort()
+            request.once('close', cancel)
+            response.once('close', cancel)
+            try {
+              await queue.waitForReady(waitMs, abort.signal)
+            } finally {
+              request.off('close', cancel)
+              response.off('close', cancel)
+            }
+            if (response.destroyed || response.writableEnded) return
+            events = closing ? [] : queue.pull(limit, leaseIds)
+          }
+          if (!response.destroyed && !response.writableEnded) sendJson(response, 200, { events })
         })
-        .catch(() => sendJson(response, 400, { error: 'invalid-request' }))
+        .catch(() => {
+          if (!response.destroyed && !response.writableEnded) sendJson(response, 400, { error: 'invalid-request' })
+        })
       return
     }
     if (request.method === 'POST' && url.pathname === '/events/ack') {
@@ -780,6 +864,7 @@ export async function startBridge(
     port: address.port,
     async close() {
       closing = true
+      queue.closeWaiters()
       await stopAllWorkers()
       await new Promise<void>(resolve => server.close(() => resolve()))
     },

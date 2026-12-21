@@ -9,13 +9,18 @@ const inlineMarkup = /(`+)[^\n]*?\1|(\*{1,3}|_{1,3}|~~)(?=\S)[^\n]*?\S\2|\[[^\]\
 const platformMarkup = /!\[|<\s*\/?\s*(?:at|person|img|image|a|button|interactive_container)\b|&(?:lt\b|amp;|#)/iu
 const nonWebLink = /\]\((?!\s*<?https?:\/\/)|^ {0,3}\[[^\]\n]+\]:(?!\s*<?https?:\/\/)|<(?!https?:\/\/)[a-z][a-z\d+.-]*:/imu
 
+/** Whether text contains platform mention/embed syntax or non-HTTP links that must be sent literally rather than as Markdown. */
+export function hasPlatformMarkup(text: string): boolean {
+  return platformMarkup.test(text) || nonWebLink.test(text)
+}
+
 /** `literal` is for text someone else wrote: every line is a typed text node, so no markup, link or mention in it is read. */
 export function messageBody(text: string, preference: ReplyFormat | 'auto' | 'literal'): { msg_type: 'post' | 'text'; content: string; format: ReplyFormat } {
   if (preference === 'literal') {
     const content = { zh_cn: { content: text.split('\n').map(line => [{ tag: 'text', text: line }]) } }
     return { msg_type: 'post', content: JSON.stringify(content), format: 'text' }
   }
-  const literal = platformMarkup.test(text) || nonWebLink.test(text)
+  const literal = hasPlatformMarkup(text)
   const markdown = !literal && (preference === 'markdown' || (preference === 'auto' && (blockMarkup.test(text) || inlineMarkup.test(text))))
   const post = markdown || literal
   const content = post ? { zh_cn: { content: [[{ tag: markdown ? 'md' : 'text', text }]] } } : { text }

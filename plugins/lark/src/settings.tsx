@@ -13,6 +13,7 @@ const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{4,128}$/u
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{4,128}$/u
 
 type ChatScope = 'p2p' | 'mentions' | 'all'
+type ReactionFeedbackMode = 'typing-done' | 'typing-only' | 'off'
 type ServiceState = AppPluginStatus['services'][number]['state']
 type Tone = 'neutral' | 'warn' | 'err' | 'ok'
 
@@ -87,6 +88,14 @@ interface LarkStatus {
   conversationReplies?: true
   larkConversationDefaults?: true
   conversationDecisions?: true
+  conversationFeedbackSupport?: boolean
+  feedback?: {
+    reactionMode: ReactionFeedbackMode
+    streamingCards: boolean
+    conversationFeedbackSupport: boolean
+    reactionScopeMissing?: true
+    cardkitScopeMissing?: true
+  }
   sourceReplySupport?: boolean
   triggerSupport: boolean
   agents: AgentTarget[]
@@ -195,6 +204,12 @@ const PREVIEW_STATUS: LarkStatus = {
   conversationReplies: true,
   larkConversationDefaults: true,
   conversationDecisions: true,
+  conversationFeedbackSupport: true,
+  feedback: {
+    reactionMode: 'typing-done',
+    streamingCards: true,
+    conversationFeedbackSupport: true,
+  },
   agents: [
     {
       id: 'agt_preview_chief',
@@ -970,6 +985,11 @@ const boolSetting = (settings: AppPluginSettings | undefined, key: string): bool
   return value === true
 }
 
+const reactionSetting = (settings: AppPluginSettings | undefined): ReactionFeedbackMode => {
+  const value = settings?.values.reactionFeedback ?? settings?.fields.find(field => field.key === 'reactionFeedback')?.default
+  return value === 'typing-only' || value === 'off' ? value : 'typing-done'
+}
+
 function splitTokens(raw: string): string[] {
   return raw
     .split(/[\s,，;；]+/u)
@@ -1294,6 +1314,8 @@ function Settings({ latch, ui }: PageProps) {
   }
 
   const inboundEnabled = boolSetting(settings, 'inboundEnabled')
+  const reactionFeedback = reactionSetting(settings)
+  const streamingCards = boolSetting(settings, 'streamingCards')
   const routes = status.routes
   const profiles = status.profiles
   const multiProfile = profiles.length > 1
@@ -1768,6 +1790,77 @@ function Settings({ latch, ui }: PageProps) {
           {routes.length > 0 && status.conversationDecisions && <p className="lk-step-desc">你在 Latch 里允许后，对方可以在飞书对话里回复数字，回答 Agent 的单选提问。</p>}
           {!inboundEnabled && <ui.Button size="sm" variant="outline" disabled={preview || saving}
             onClick={() => void savePatch({inboundEnabled:true})}>恢复接收</ui.Button>}
+        </section>
+      )}
+      {status.cli.installed && (routes.length > 0 || readyAccount) && (
+        <section className="lk-section" aria-label="回复体验与反馈">
+          <div className="lk-section-head">
+            <h3 className="lk-section-title">回复体验与反馈</h3>
+            {status.feedback?.conversationFeedbackSupport ? (
+              <ui.Badge tone="ok">实时进度可用</ui.Badge>
+            ) : status.feedback ? (
+              <ui.Badge tone="neutral">基础模式</ui.Badge>
+            ) : null}
+          </div>
+          <div className="lk-well">
+            <div className="lk-row-item">
+              <div className="lk-row-main">
+                <span className="lk-row-title">消息表情反馈</span>
+                <span className="lk-row-sub">
+                  收到来信立刻贴 Typing 表情提示正在处理；默认在回复送达后自动替换为 DONE。
+                </span>
+              </div>
+              <ui.Segmented
+                label="消息表情反馈"
+                value={reactionFeedback}
+                disabled={preview || saving}
+                options={[
+                  { value: 'typing-done', label: 'Typing → DONE' },
+                  { value: 'typing-only', label: '仅 Typing' },
+                  { value: 'off', label: '关闭' },
+                ]}
+                onChange={value => void savePatch({ reactionFeedback: value })}
+              />
+            </div>
+            <div className="lk-row-item">
+              <div className="lk-row-main">
+                <div className="lk-row-title-line">
+                  <span className="lk-row-title">直回流式进度卡片</span>
+                  <span className="lk-tag">CardKit 2.0</span>
+                </div>
+                <span className="lk-row-sub">
+                  仅对已允许直接回复的对话生效：思考较久或输出正文时实时更新卡片，最终原位定稿，不产生重复消息。
+                </span>
+              </div>
+              <ui.Switch
+                label="直回流式进度卡片"
+                checked={streamingCards}
+                disabled={preview || saving}
+                onChange={checked => void savePatch({ streamingCards: checked })}
+              />
+            </div>
+            {status.feedback?.reactionScopeMissing ? (
+              <div className="lk-row-pad">
+                <span className="lk-row-warn">
+                  机器人缺少 im:message.reactions:write_only 权限，表情反馈已自动跳过；在飞书开放平台开通并发布版本后点击刷新即可生效。
+                </span>
+              </div>
+            ) : null}
+            {status.feedback?.cardkitScopeMissing ? (
+              <div className="lk-row-pad">
+                <span className="lk-row-warn">
+                  机器人缺少 cardkit:card:write 权限，流式进度卡片已自动回退为普通消息回复；开通并发布版本后点击刷新即可生效。
+                </span>
+              </div>
+            ) : null}
+            {status.feedback && !status.feedback.conversationFeedbackSupport ? (
+              <div className="lk-row-pad">
+                <span className="lk-row-sub">
+                  当前 Latch Host 尚未启用实时进度通道，将使用基础 Typing → DONE 反馈；升级 Latch 后自动启用流式进度卡片。
+                </span>
+              </div>
+            ) : null}
+          </div>
         </section>
       )}
       {status.cli.installed && <details className="lk-section">

@@ -12,6 +12,12 @@ import { defineHostModule, type PluginContext } from '@latch-code/plugin-sdk'
 import { runCommand } from '@latch-code/plugin-sdk/node'
 import { ConversationDecisions, receive } from './decisions.ts'
 import type { PluginDecisionBridge } from './decisions-sdk.ts'
+import {
+  LarkFeedbackManager,
+  normalizeReactionMode,
+  type LarkFeedbackDiagnostics,
+  type RuntimeFeedbackEvent,
+} from './feedback.ts'
 import { toolMessageBody } from './message-format.ts'
 import { sendSourceReply, sourceReply, type SourceReply, type SourceReplyInput, type SourceReplyResult } from './source-reply.ts'
 import type { AggregateBridgeState, ProfileWorkerSnapshot } from '../service/bridge.ts'
@@ -49,8 +55,10 @@ const COMMAND_TIMEOUT_MS = 20_000
 const PROBE_TIMEOUT_MS = 5_000
 const STATUS_CACHE_TTL_MS = 20_000
 const OUTPUT_BYTES = 128 * 1024
-const POLL_INTERVAL_MS = 1500
-const INITIAL_POLL_MS = 200
+const LONG_POLL_WAIT_MS = 15_000
+const LONG_POLL_FETCH_TIMEOUT_MS = 25_000
+const POLL_BACKOFF_MS = 1_500
+const INITIAL_POLL_MS = 60
 const MAX_DELIVERED_CACHE = 2048
 
 /** Runtime shape of `context.agents` on Latch Hosts that support plugin agent triggers. */
@@ -67,7 +75,9 @@ export interface RuntimeAgentBridge extends PluginDecisionBridge {
   readonly conversationReplies?: true
   readonly conversationReplyTiming?: true
   readonly larkConversationDefaults?: true
+  readonly conversationFeedback?: true
   registerReplyHandler?(handler: (input: SourceReplyInput) => Promise<SourceReplyResult>, options: { outboundTools: readonly string[] }): void
+  registerFeedbackHandler?(handler: (event: RuntimeFeedbackEvent) => void | Promise<void>): void
   list(): Promise<RuntimeAgentTarget[]>
   trigger(input: {
     requestId: string
@@ -77,7 +87,7 @@ export interface RuntimeAgentBridge extends PluginDecisionBridge {
     prompt: string
     projectId?: string
     reply?: SourceReply
-  }): Promise<{ sessionId: string; created: boolean; replayed: boolean }>
+  }): Promise<{ sessionId: string; created: boolean; replayed: boolean; status?: 'held' }>
 }
 
 export interface RuntimeServiceConnection {
@@ -116,6 +126,8 @@ export interface LarkStatusView {
   larkConversationDefaults?: true
   /** This Host can let a permitted person answer an Agent's question in the conversation. */
   conversationDecisions?: true
+  conversationFeedbackSupport?: boolean
+  feedback?: LarkFeedbackDiagnostics
   agents: RuntimeAgentTarget[]
   lastTrigger?: {
     at: string
@@ -311,6 +323,19 @@ function resolveToolProfile(raw: unknown, fallback: string | undefined): string 
   return clean
 }
 
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve()
+  return new Promise<void>(resolve => {
+    const done = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
 function profileTag(profile: string | undefined): string {
   return profile ? `（档案 ${profile}）` : ''
 }
@@ -325,6 +350,10 @@ export default defineHostModule({
     const larkConversationDefaults = conversationReplies && sourceReplySupport && context.agents?.larkConversationDefaults === true
     // Only such a Host knows `reply.sender`; an older one refuses a reply source with a field it does not know.
     const conversationDecisions = sourceReplySupport && context.agents?.conversationDecisions === true
+    const conversationFeedbackSupport =
+      sourceReplySupport && context.agents?.conversationFeedback === true && typeof context.agents?.registerFeedbackHandler === 'function'
+    const reactionMode = normalizeReactionMode(context.settings.get('reactionFeedback'))
+    const streamingCards = context.settings.get('streamingCards') !== false
     const routes = resolveRoutes(key => context.settings.get(key), larkConversationDefaults)
     const enabledRoutes = routes.filter(route => route.enabled)
     const bridgeTargets = buildBridgeTargets(enabledRoutes.filter(route => !route.sourceReply || sourceReplySupport))
@@ -334,16 +363,37 @@ export default defineHostModule({
     const defaultToolProfile =
       legacyProfile ?? (routeProfiles.length === 1 && routes.every(r => r.profile === routeProfiles[0]) ? routeProfiles[0] : undefined)
 
+    const invokeRaw = (args: readonly string[], options: { signal: AbortSignal; input?: string }) =>
+      runLark(name => context.findCommand(name), home, undefined, args, options)
+
+    const feedback = new LarkFeedbackManager({
+      reactionMode,
+      streamingCards,
+      conversationFeedbackSupport,
+      invoke: invokeRaw,
+    })
+
     // One path for every message this module writes into the conversation an event came from.
-    const deliver = (input: SourceReplyInput, format?: 'literal') => sendSourceReply(
-      input,
-      () => context.settings.get('inboundEnabled') === true
-        ? resolveRoutes(key => context.settings.get(key), larkConversationDefaults).find(route => route.id === input.target.route)
-        : undefined,
-      (args, options) => runLark(name => context.findCommand(name), home, undefined, args, options),
-      format,
-    )
+    const deliver = (input: SourceReplyInput, format?: 'literal') =>
+      sendSourceReply(
+        input,
+        () =>
+          context.settings.get('inboundEnabled') === true
+            ? resolveRoutes(key => context.settings.get(key), larkConversationDefaults).find(route => route.id === input.target.route)
+            : undefined,
+        invokeRaw,
+        format ?? 'auto',
+        format === 'literal'
+          ? undefined
+          : {
+              finalizeCard: (turnId, text, signal, authorize) => feedback.finalizeReplyCard(turnId, text, signal, authorize),
+              onDelivered: (turnId, target) => feedback.onReplyDelivered(turnId, target),
+            },
+      )
     context.agents?.registerReplyHandler?.(input => deliver(input), { outboundTools: ['lark_reply_message', 'lark_send_message'] })
+    if (conversationFeedbackSupport) {
+      context.agents?.registerFeedbackHandler?.(event => feedback.handle(event))
+    }
 
     let lastTrigger: LarkStatusView['lastTrigger']
     let configSynced = false
@@ -388,16 +438,23 @@ export default defineHostModule({
       configSynced = true
     }
 
-    async function pollOnce(): Promise<void> {
-      if (!context.service) return
+    async function pollOnce(): Promise<boolean> {
+      if (!context.service) return false
       const conn = context.service('bridge')
-      if (!conn || conn.state !== 'running' || !conn.token) return
+      if (!conn || conn.state !== 'running' || !conn.token) return false
       if (!configSynced) {
         await syncBridgeConfig(conn, controller.signal).catch(() => undefined)
       }
-      if (!inboundEnabled || enabledRoutes.length === 0 || !context.agents) return
+      if (!inboundEnabled || enabledRoutes.length === 0 || !context.agents) return false
 
-      const pulled = await bridgeJson<{ events?: QueuedLarkEvent[] }>(conn, 'POST', '/events/pull', { limit: 4, leaseIds: true }, controller.signal)
+      const pullSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(LONG_POLL_FETCH_TIMEOUT_MS)])
+      const pulled = await bridgeJson<{ events?: QueuedLarkEvent[] }>(
+        conn,
+        'POST',
+        '/events/pull',
+        { limit: 8, leaseIds: true, waitMs: LONG_POLL_WAIT_MS },
+        pullSignal,
+      )
       const items = Array.isArray(pulled.events) ? pulled.events : []
       for (const item of items) {
         if (controller.signal.aborted) break
@@ -435,17 +492,28 @@ export default defineHostModule({
               ...(reply ? { reply } : {}),
             })
             rememberDelivered(deliveryKey)
+            // Older Hosts without `conversationFeedback`: show `Typing` immediately only for accepted non-held turns.
+            if (!conversationFeedbackSupport && reply && result.status !== 'held' && !result.replayed) {
+              feedback.onLegacyAccepted(reply.target)
+            }
             lastTrigger = {
               at: new Date().toISOString(),
               ok: true,
               routeId: route.id,
               agentId: route.agentId,
               ...(route.profile ? { profile: route.profile } : {}),
-              sessionId: result.sessionId,
-              message: result.replayed ? '已重放原事件' : result.created ? '已开启新话题会话' : '已续聊原话题会话',
+              ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+              message:
+                result.status === 'held'
+                  ? '等待所有者决定是否接入'
+                  : result.replayed
+                    ? '已重放原事件'
+                    : result.created
+                      ? '已开启新话题会话'
+                      : '已续聊原话题会话',
             }
           } catch (cause) {
-            if (controller.signal.aborted) return
+            if (controller.signal.aborted) return true
             const message = cleanText(cause instanceof Error ? cause.message : '触发失败', 200) || '触发失败'
             const retry = shouldRetryTrigger(cause)
             if (retry) anyRetryable = true
@@ -460,9 +528,10 @@ export default defineHostModule({
             }
           }
         }
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted) return true
         await bridgeJson(conn, 'POST', '/events/ack', { ...ack, requeue: anyRetryable }, controller.signal).catch(() => undefined)
       }
+      return true
     }
 
     const initialConn = context.service?.('bridge')
@@ -471,26 +540,25 @@ export default defineHostModule({
     }
 
     if (inboundEnabled && enabledRoutes.length > 0 && context.agents && context.service) {
-      let running = false
-      const tick = () => {
-        if (running || controller.signal.aborted) return
-        running = true
-        void pollOnce()
-          .catch(() => undefined)
-          .finally(() => {
-            running = false
-          })
+      const runLoop = async () => {
+        await sleep(INITIAL_POLL_MS, controller.signal)
+        while (!controller.signal.aborted) {
+          let active = false
+          try {
+            active = await pollOnce()
+          } catch {
+            active = false
+          }
+          if (controller.signal.aborted) break
+          if (!active) await sleep(POLL_BACKOFF_MS, controller.signal)
+        }
       }
-      const initialTimer = setTimeout(tick, INITIAL_POLL_MS)
-      const timer = setInterval(tick, POLL_INTERVAL_MS)
-      context.onDispose(() => {
-        controller.abort()
-        clearTimeout(initialTimer)
-        clearInterval(timer)
-      })
-    } else {
-      context.onDispose(() => controller.abort())
+      void runLoop()
     }
+    context.onDispose(async () => {
+      controller.abort()
+      await feedback.dispose()
+    })
 
     // ---- Settings Page Methods ----
     let cachedInspection: { key: string; at: number; data: { cli: LarkAuthSummary; profiles: LarkProfileInfo[] } } | undefined
@@ -548,6 +616,8 @@ export default defineHostModule({
           ...(conversationReplies ? { conversationReplies: true as const } : {}),
           ...(larkConversationDefaults ? { larkConversationDefaults: true as const } : {}),
           ...(decisions ? { conversationDecisions: true as const } : {}),
+          conversationFeedbackSupport,
+          feedback: feedback.diagnostics(),
           agents,
           ...(lastTrigger ? { lastTrigger } : {}),
         }

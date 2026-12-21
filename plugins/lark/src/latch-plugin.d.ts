@@ -4,6 +4,8 @@ export {}
 declare module '@latch-code/plugin-sdk' {
   interface LatchPluginSettingsMap {
     inboundEnabled: boolean
+    reactionFeedback: "typing-done" | "typing-only" | "off"
+    streamingCards: boolean
     routesJson: string | undefined
     targetAgentId: string | undefined
     chatScope: "p2p" | "mentions" | "all"

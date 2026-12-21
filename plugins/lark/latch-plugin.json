@@ -2,7 +2,7 @@
   "formatVersion": 2,
   "id": "lark",
   "name": "飞书 / Lark",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "把飞书或 Lark 机器人连接到个人 Agent，在私聊和群里的 @ 中对话，并在 Latch 查看往来消息。",
   "requires": {
     "appSdk": "^1"
@@ -23,6 +23,25 @@
       "key": "inboundEnabled",
       "title": "接收飞书 / Lark 消息触发 Agent",
       "description": "已连接的机器人会把来信交给选定的 Agent。关闭后暂停接收。",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "reactionFeedback",
+      "title": "消息表情反馈",
+      "description": "收到消息开始处理时在原消息贴 Typing 表情；默认在回复发出后替换为 DONE，也可仅在执行期间显示或关闭（需机器人开通 im:message.reactions:write_only 权限）。",
+      "type": "select",
+      "options": [
+        { "value": "typing-done", "label": "处理中 Typing，回复后换 DONE" },
+        { "value": "typing-only", "label": "仅处理中显示 Typing" },
+        { "value": "off", "label": "关闭表情反馈" }
+      ],
+      "default": "typing-done"
+    },
+    {
+      "key": "streamingCards",
+      "title": "直回流式进度卡片（CardKit 2.0）",
+      "description": "在已允许直接回复的会话中，思考较久或输出正文时通过飞书 CardKit 2.0 卡片实时展示进度并在原卡片内完成回复；缺少 cardkit:card:write 权限时自动回退为普通消息。",
       "type": "boolean",
       "default": true
     },

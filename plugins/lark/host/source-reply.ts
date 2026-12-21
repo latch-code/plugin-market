@@ -22,13 +22,26 @@ export interface SourceReplyInput {
   target: Readonly<Record<string, string>>
   text: string
   operationId: string
+  turnId?: string
   signal: AbortSignal
   authorize(): void
 }
 
 export type SourceReplyResult = { status: 'sent'; receipt: string; format: ReplyFormat } | { status: 'unknown' | 'unavailable' }
-type Result = { code: number | null; signal: string | null; timedOut: boolean; stdout: string }
+type Result = { code: number | null; signal: string | null; timedOut: boolean; stdout: string; stderr?: string }
 type Invoke = (args: readonly string[], options: { signal: AbortSignal; input?: string }) => Promise<Result>
+
+export interface SendSourceReplyHooks {
+  /** Finalize an already-open CardKit 2.0 streaming card in place; return `undefined` to send a standard message. */
+  finalizeCard?(
+    turnId: string | undefined,
+    text: string,
+    signal: AbortSignal,
+    authorize: () => void,
+  ): Promise<SourceReplyResult | undefined>
+  /** Runs best-effort after a reply has been verified as delivered (e.g. swap `Typing` reaction to `DONE`). */
+  onDelivered?(turnId: string | undefined, target: Readonly<Record<string, string>>): void | Promise<void>
+}
 
 const routeHash = (route: LarkRoute): string => createHash('sha256').update(JSON.stringify(route)).digest('hex')
 const succeeded = (res: Result): boolean => res.code === 0 && res.signal === null && !res.timedOut
@@ -88,10 +101,11 @@ export function sourceReply(
 }
 
 export async function sendSourceReply(
-  { target, text, operationId, signal, authorize }: SourceReplyInput,
+  { target, text, operationId, turnId, signal, authorize }: SourceReplyInput,
   currentRoute: () => LarkRoute | undefined,
   invoke: Invoke,
   format: ReplyFormat | 'auto' | 'literal' = 'auto',
+  hooks?: SendSourceReplyHooks,
 ): Promise<SourceReplyResult> {
   const route = currentRoute()
   const matchesRoute = (now: LarkRoute | undefined) =>
@@ -113,6 +127,20 @@ export async function sendSourceReply(
     return { status: 'unavailable' }
   }
 
+  if (hooks?.finalizeCard) {
+    try {
+      const finalized = await hooks.finalizeCard(turnId, text, signal, authorize)
+      if (finalized) {
+        if (finalized.status === 'sent') {
+          void Promise.resolve(hooks.onDelivered?.(turnId, target)).catch(() => undefined)
+        }
+        return finalized
+      }
+    } catch {
+      // Fall through to standard reply delivery only if card finalization threw before touching the card.
+    }
+  }
+
   try {
     const { msg_type, content, format: sentAs } = messageBody(text, format)
     const data = { msg_type, content, uuid: operationId, ...(target.thread === 'true' ? { reply_in_thread: true } : {}) }
@@ -124,6 +152,7 @@ export async function sendSourceReply(
       const response = JSON.parse(result.stdout) as { ok?: unknown; data?: { message_id?: unknown; chat_id?: unknown } } | null
       const receipt = response?.data?.message_id
       if (response?.ok === true && typeof receipt === 'string' && validMessageId(receipt) && receipt !== target.message && response.data?.chat_id === target.chat) {
+        void Promise.resolve(hooks?.onDelivered?.(turnId, target)).catch(() => undefined)
         return { status: 'sent', receipt, format: sentAs }
       }
     }

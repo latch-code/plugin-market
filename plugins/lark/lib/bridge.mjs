@@ -258,6 +258,7 @@ var MAX_SEEN = 4096;
 var MAX_LINE_BYTES = 512 * 1024;
 var MAX_STDERR_LINE_BYTES = 64 * 1024;
 var BODY_LIMIT = 64 * 1024;
+var MAX_PULL_WAIT_MS = 25e3;
 var STATUS_TIMEOUT_MS = 15e3;
 var READY_TIMEOUT_MS = 3e4;
 var LOGIN_RETRY_MS = 3e4;
@@ -364,6 +365,7 @@ var EventQueue = class {
   // Pending and leased entries stay in arrival order and remain deduplicated until acknowledged.
   entries = /* @__PURE__ */ new Map();
   settled = /* @__PURE__ */ new Set();
+  waiters = /* @__PURE__ */ new Set();
   now;
   received = 0;
   filtered = 0;
@@ -376,6 +378,58 @@ var EventQueue = class {
   remember(id) {
     this.settled.add(id);
     if (this.settled.size > MAX_SEEN) this.settled.delete(this.settled.values().next().value);
+  }
+  notifyWaiters() {
+    if (!this.waiters.size) return;
+    for (const wake of [...this.waiters]) wake();
+  }
+  hasReady(now = this.now()) {
+    const threads = /* @__PURE__ */ new Set();
+    for (const entry of this.entries.values()) {
+      if (threads.has(entry.thread)) continue;
+      threads.add(entry.thread);
+      if (entry.retryAt <= now && (!entry.lease || entry.lease.until <= now)) return true;
+    }
+    return false;
+  }
+  nextReadyDelayMs(now = this.now()) {
+    let soonest;
+    const threads = /* @__PURE__ */ new Set();
+    for (const entry of this.entries.values()) {
+      if (threads.has(entry.thread)) continue;
+      threads.add(entry.thread);
+      const due = Math.max(entry.retryAt, entry.lease?.until ?? 0);
+      if (due <= now) return 0;
+      const delta = due - now;
+      if (soonest === void 0 || delta < soonest) soonest = delta;
+    }
+    return soonest;
+  }
+  /** Wait until at least one pullable event arrives, a retry/lease expires, `waitMs` elapses, or `signal` aborts. */
+  waitForReady(waitMs, signal) {
+    const bounded = Math.max(0, Math.min(Math.floor(waitMs), MAX_PULL_WAIT_MS));
+    if (bounded <= 0 || signal?.aborted || this.hasReady()) return Promise.resolve();
+    const nextDue = this.nextReadyDelayMs();
+    const timeoutMs = nextDue !== void 0 ? Math.min(bounded, Math.max(1, nextDue)) : bounded;
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        this.waiters.delete(done);
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      this.waiters.add(done);
+      timer = setTimeout(done, timeoutMs);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+  /** Wake all pending long-poll waiters during shutdown so HTTP connections close promptly. */
+  closeWaiters() {
+    this.notifyWaiters();
   }
   push(event, scope, profile, botOpenId, account) {
     const id = buildQueuedEventId(profile, event.messageId);
@@ -396,6 +450,7 @@ var EventQueue = class {
     const item = { id, receivedAt, ...cleanProfile ? { profile: cleanProfile } : {}, event: normalized, ...account ? { account } : {} };
     this.entries.set(id, { item, thread: buildThreadKey(normalized, cleanProfile), retryAt: 0, retries: 0 });
     this.lastEventAt = receivedAt;
+    this.notifyWaiters();
     return "enqueued";
   }
   pull(limit, leaseIds = false) {
@@ -430,6 +485,7 @@ var EventQueue = class {
       }
       count++;
     }
+    if (count > 0 && this.hasReady(now)) this.notifyWaiters();
     return count;
   }
   stats() {
@@ -824,11 +880,30 @@ async function startBridge(config, options) {
       return;
     }
     if (request.method === "POST" && url.pathname === "/events/pull") {
-      void readJsonBody(request).then((body) => {
+      void readJsonBody(request).then(async (body) => {
         const limit = body && typeof body === "object" && typeof body.limit === "number" ? body.limit : 8;
         const leaseIds = Boolean(body && typeof body === "object" && body.leaseIds === true);
-        sendJson(response, 200, { events: queue.pull(limit, leaseIds) });
-      }).catch(() => sendJson(response, 400, { error: "invalid-request" }));
+        const rawWait = body && typeof body === "object" && typeof body.waitMs === "number" ? body.waitMs : 0;
+        const waitMs = Number.isFinite(rawWait) ? Math.max(0, Math.min(Math.floor(rawWait), MAX_PULL_WAIT_MS)) : 0;
+        let events = queue.pull(limit, leaseIds);
+        if (events.length === 0 && waitMs > 0 && !closing) {
+          const abort = new AbortController();
+          const cancel = () => abort.abort();
+          request.once("close", cancel);
+          response.once("close", cancel);
+          try {
+            await queue.waitForReady(waitMs, abort.signal);
+          } finally {
+            request.off("close", cancel);
+            response.off("close", cancel);
+          }
+          if (response.destroyed || response.writableEnded) return;
+          events = closing ? [] : queue.pull(limit, leaseIds);
+        }
+        if (!response.destroyed && !response.writableEnded) sendJson(response, 200, { events });
+      }).catch(() => {
+        if (!response.destroyed && !response.writableEnded) sendJson(response, 400, { error: "invalid-request" });
+      });
       return;
     }
     if (request.method === "POST" && url.pathname === "/events/ack") {
@@ -855,6 +930,7 @@ async function startBridge(config, options) {
     port: address.port,
     async close() {
       closing = true;
+      queue.closeWaiters();
       await stopAllWorkers();
       await new Promise((resolve) => server.close(() => resolve()));
     }

@@ -1,5 +1,5 @@
 // host/host.ts
-import { randomUUID } from "node:crypto";
+import { randomUUID as randomUUID2 } from "node:crypto";
 import { userInfo } from "node:os";
 import { dirname } from "node:path";
 
@@ -760,17 +760,23 @@ async function receive(item, routes, replyOf, decisions) {
   return { matched, replies, answered };
 }
 
+// host/streaming-card.ts
+import { randomUUID } from "node:crypto";
+
 // host/message-format.ts
 var blockMarkup = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:[-*+]|\d{1,9}[.)])[ \t]+|`{3,}|~{3,}|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$|\|?\s*:?-{3,}:?\s*\|)/mu;
 var inlineMarkup = /(`+)[^\n]*?\1|(\*{1,3}|_{1,3}|~~)(?=\S)[^\n]*?\S\2|\[[^\]\n]+\](?:\(|\[)|<https?:\/\//iu;
 var platformMarkup = /!\[|<\s*\/?\s*(?:at|person|img|image|a|button|interactive_container)\b|&(?:lt\b|amp;|#)/iu;
 var nonWebLink = /\]\((?!\s*<?https?:\/\/)|^ {0,3}\[[^\]\n]+\]:(?!\s*<?https?:\/\/)|<(?!https?:\/\/)[a-z][a-z\d+.-]*:/imu;
+function hasPlatformMarkup(text) {
+  return platformMarkup.test(text) || nonWebLink.test(text);
+}
 function messageBody(text, preference) {
   if (preference === "literal") {
     const content2 = { zh_cn: { content: text.split("\n").map((line) => [{ tag: "text", text: line }]) } };
     return { msg_type: "post", content: JSON.stringify(content2), format: "text" };
   }
-  const literal = platformMarkup.test(text) || nonWebLink.test(text);
+  const literal = hasPlatformMarkup(text);
   const markdown = !literal && (preference === "markdown" || preference === "auto" && (blockMarkup.test(text) || inlineMarkup.test(text)));
   const post = markdown || literal;
   const content = post ? { zh_cn: { content: [[{ tag: markdown ? "md" : "text", text }]] } } : { text };
@@ -780,6 +786,736 @@ function toolMessageBody(text, preference) {
   const body = messageBody(text, preference);
   return body.msg_type === "text" ? { flags: ["--text", "-"], input: text } : { flags: ["--msg-type", "post", "--content", "-"], input: body.content.replaceAll("<", "\\u003c") };
 }
+
+// host/streaming-card.ts
+var CARD_BODY_ELEMENT_ID = "stream_body";
+var APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,60}$/u;
+var CARD_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/u;
+var DEFAULT_OPEN_DELAY_MS = 2500;
+var DEFAULT_STREAM_THROTTLE_MS = 280;
+var SCOPE_COOLDOWN_MS = 10 * 6e4;
+var RATE_COOLDOWN_MS = 15e3;
+var BACKGROUND_TIMEOUT_MS = 8e3;
+function invokeSucceeded(res) {
+  return res.code === 0 && res.signal === null && !res.timedOut;
+}
+function validAppId(value) {
+  return typeof value === "string" && APP_ID_RE.test(value.trim());
+}
+function classifyLarkApiError(res) {
+  let codeNum;
+  let message = "";
+  try {
+    const parsed = JSON.parse(res.stdout);
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.code === "number") codeNum = parsed.code;
+      else if (typeof parsed.error?.code === "number") codeNum = parsed.error.code;
+      if (typeof parsed.msg === "string") message += ` ${parsed.msg}`;
+      if (typeof parsed.error?.message === "string") message += ` ${parsed.error.message}`;
+    }
+  } catch {
+  }
+  const combined = `${message} ${res.stderr ?? ""} ${res.stdout.slice(0, 400)}`;
+  if (codeNum === 99991672 || codeNum === 99991663 || codeNum === 99991664 || codeNum === 99991668 || /\b99991672\b|\b99991663\b|\b99991664\b|cardkit:card|im:message\.reactions|access denied|no permission|lacks? required .*scope/iu.test(
+    combined
+  ))
+    return "scope-missing";
+  if (codeNum === 99991400 || codeNum === 99991429 || codeNum === 429 || /\b99991400\b|\b99991429\b|\b429\b|too many requests|rate[- ]?limit|frequency limit/iu.test(combined))
+    return "rate-limited";
+  return "other";
+}
+function canRenderInCardKit(text) {
+  return text.trim().length > 0 && text.length <= 4e3 && !hasPlatformMarkup(text);
+}
+function compactCardSummary(text, fallback = "新回复") {
+  const flat = text.replace(/```[A-Za-z0-9_-]*\n?/gu, " ").replace(/[`#>*_~]/gu, "").replace(/\s+/gu, " ").trim();
+  if (!flat) return fallback;
+  const clipped = flat.length > 60 ? `${flat.slice(0, 59).replace(/[\uD800-\uDBFF]$/u, "")}…` : flat;
+  return clipped || fallback;
+}
+function buildStreamingCardData(initialContent, summary) {
+  return {
+    type: "card_json",
+    data: JSON.stringify({
+      schema: "2.0",
+      config: {
+        streaming_mode: true,
+        update_multi: true,
+        summary: { content: compactCardSummary(summary, "正在思考…") },
+        streaming_config: {
+          print_frequency_ms: { default: 50, android: 50, ios: 50, pc: 50 },
+          print_step: { default: 2, android: 2, ios: 2, pc: 2 },
+          print_strategy: "fast"
+        }
+      },
+      body: {
+        elements: [
+          {
+            tag: "markdown",
+            content: initialContent,
+            element_id: CARD_BODY_ELEMENT_ID
+          }
+        ]
+      }
+    })
+  };
+}
+function buildCardReplyPayload(cardId, uuid, replyInThread) {
+  return {
+    msg_type: "interactive",
+    content: JSON.stringify({ type: "card", data: { card_id: cardId } }),
+    uuid,
+    ...replyInThread ? { reply_in_thread: true } : {}
+  };
+}
+function buildStreamContentPayload(content, sequence, uuid) {
+  return { content, sequence, uuid };
+}
+function buildStreamCloseSettingsPayload(summary, sequence, uuid) {
+  return {
+    settings: JSON.stringify({
+      config: {
+        streaming_mode: false,
+        update_multi: true,
+        summary: { content: compactCardSummary(summary) }
+      }
+    }),
+    sequence,
+    uuid
+  };
+}
+function parseCardId(stdout) {
+  try {
+    const parsed = JSON.parse(stdout);
+    const ok = parsed?.ok === true || parsed?.code === 0;
+    const cardId = parsed?.data?.card_id;
+    return ok && typeof cardId === "string" && CARD_ID_RE.test(cardId) ? cardId : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function parseReplyMessageId(stdout, expectedChatId, sourceMessageId) {
+  try {
+    const parsed = JSON.parse(stdout);
+    const ok = parsed?.ok === true || parsed?.code === 0;
+    const messageId = parsed?.data?.message_id;
+    if (ok && typeof messageId === "string" && validMessageId(messageId) && messageId !== sourceMessageId && parsed?.data?.chat_id === expectedChatId)
+      return messageId;
+  } catch {
+  }
+  return void 0;
+}
+function parseApiOk(stdout) {
+  try {
+    const parsed = JSON.parse(stdout);
+    return Boolean(parsed && (parsed.ok === true || parsed.code === 0));
+  } catch {
+    return false;
+  }
+}
+var LarkStreamingCardManager = class {
+  sessions = /* @__PURE__ */ new Map();
+  scopeBlockedUntil = /* @__PURE__ */ new Map();
+  rateBlockedUntil = /* @__PURE__ */ new Map();
+  scopeMissingApps = /* @__PURE__ */ new Set();
+  options;
+  now;
+  openDelayMs;
+  streamThrottleMs;
+  disposed = false;
+  constructor(options) {
+    this.options = options;
+    this.now = options.now ?? Date.now;
+    this.openDelayMs = options.openDelayMs ?? DEFAULT_OPEN_DELAY_MS;
+    this.streamThrottleMs = options.streamThrottleMs ?? DEFAULT_STREAM_THROTTLE_MS;
+  }
+  hasScopeMissing() {
+    return this.scopeMissingApps.size > 0;
+  }
+  isBlocked(appId) {
+    const current = this.now();
+    return (this.scopeBlockedUntil.get(appId) ?? 0) > current || (this.rateBlockedUntil.get(appId) ?? 0) > current;
+  }
+  noteFailure(appId, res) {
+    const kind = classifyLarkApiError(res);
+    if (kind === "scope-missing") {
+      this.scopeMissingApps.add(appId);
+      this.scopeBlockedUntil.set(appId, this.now() + SCOPE_COOLDOWN_MS);
+    } else if (kind === "rate-limited") {
+      this.rateBlockedUntil.set(appId, this.now() + RATE_COOLDOWN_MS);
+    }
+  }
+  ensureSession(turnId, target) {
+    if (!this.options.enabled || this.disposed) return void 0;
+    const existing = this.sessions.get(turnId);
+    if (existing) return existing.closed ? void 0 : existing;
+    if (!validAppId(target.app) || !validMessageId(target.message) || !validChatId(target.chat) || !validOpenId(target.bot))
+      return void 0;
+    if (this.isBlocked(target.app)) return void 0;
+    const session = {
+      turnId,
+      appId: target.app.trim(),
+      messageId: target.message.trim(),
+      chatId: target.chat.trim(),
+      replyInThread: target.thread === "true",
+      sequence: 0,
+      openedWithBody: false,
+      lastSentAt: 0,
+      latestActivity: "正在思考…",
+      closed: false,
+      queue: Promise.resolve()
+    };
+    this.sessions.set(turnId, session);
+    return session;
+  }
+  serial(session, work) {
+    const next = session.queue.catch(() => void 0).then(work);
+    session.queue = next.catch(() => void 0);
+    return next;
+  }
+  /** Arms a delayed thinking card for long-running direct-reply turns so short answers stay single-shot. */
+  onAccepted(turnId, target, directReply) {
+    if (!directReply || !this.options.enabled || this.disposed) return;
+    const session = this.ensureSession(turnId, target);
+    if (!session || session.openTimer || session.cardId) return;
+    session.openTimer = setTimeout(() => {
+      session.openTimer = void 0;
+      if (this.disposed || session.closed || session.cardId || this.isBlocked(session.appId)) return;
+      void this.serial(session, async () => {
+        if (this.disposed || session.closed || session.cardId || this.isBlocked(session.appId)) return;
+        await this.openCard(session, session.latestActivity, false, AbortSignal.timeout(BACKGROUND_TIMEOUT_MS));
+      });
+    }, this.openDelayMs);
+  }
+  /** Updates the high-level status label; cancels delayed card opening if direct-reply permission was revoked. */
+  onWorking(turnId, target, directReply, activity) {
+    const session = this.sessions.get(turnId);
+    if (!directReply) {
+      if (session?.openTimer) {
+        clearTimeout(session.openTimer);
+        session.openTimer = void 0;
+      }
+      return;
+    }
+    const active = session ?? this.ensureSession(turnId, target);
+    if (!active || active.closed) return;
+    active.latestActivity = activity || "正在思考…";
+    if (active.cardId && !active.openedWithBody && active.lastContent !== active.latestActivity) {
+      this.scheduleFlush(active, active.latestActivity);
+    }
+  }
+  /** Streams verified `latch-reply` body text into the card with throttling and latest-wins coalescing. */
+  onStreaming(turnId, target, text, signal, authorize) {
+    if (!this.options.enabled || this.disposed || !canRenderInCardKit(text)) return;
+    const session = this.ensureSession(turnId, target);
+    if (!session || session.closed || this.isBlocked(session.appId)) return;
+    if (session.openTimer) {
+      clearTimeout(session.openTimer);
+      session.openTimer = void 0;
+    }
+    if (!session.cardId) {
+      void this.serial(session, async () => {
+        if (this.disposed || session.closed || signal.aborted || this.isBlocked(session.appId)) return;
+        try {
+          authorize();
+        } catch {
+          return;
+        }
+        if (!session.cardId) {
+          await this.openCard(session, text, true, signal);
+        } else if (session.lastContent !== text) {
+          await this.putContent(session, text, signal);
+          session.openedWithBody = true;
+        }
+      });
+      return;
+    }
+    session.openedWithBody = true;
+    this.scheduleFlush(session, text, authorize);
+  }
+  scheduleFlush(session, content, authorize) {
+    if (session.closed || this.disposed) return;
+    session.pendingContent = content;
+    if (authorize) session.pendingAuthorize = authorize;
+    if (session.flushTimer) return;
+    const elapsed = this.now() - session.lastSentAt;
+    const wait = Math.max(0, this.streamThrottleMs - elapsed);
+    session.flushTimer = setTimeout(() => {
+      session.flushTimer = void 0;
+      if (this.disposed || session.closed) return;
+      const nextText = session.pendingContent;
+      const nextAuth = session.pendingAuthorize;
+      session.pendingContent = void 0;
+      session.pendingAuthorize = void 0;
+      if (!nextText || nextText === session.lastContent) return;
+      void this.serial(session, async () => {
+        if (this.disposed || session.closed || !session.cardId || this.isBlocked(session.appId)) return;
+        try {
+          nextAuth?.();
+        } catch {
+          return;
+        }
+        await this.putContent(session, nextText, AbortSignal.timeout(BACKGROUND_TIMEOUT_MS));
+      });
+    }, wait);
+  }
+  async openCard(session, initialContent, isBody, signal) {
+    if (this.isBlocked(session.appId) || signal.aborted) return;
+    const createRes = await this.options.invoke([...profileArgs(session.appId), "api", "POST", "/open-apis/cardkit/v1/cards", "--as", "bot", "--data", "-", "--format", "json"], {
+      signal,
+      input: JSON.stringify(buildStreamingCardData(initialContent, isBody ? initialContent : session.latestActivity))
+    }).catch(() => void 0);
+    if (!createRes || !invokeSucceeded(createRes)) {
+      if (createRes) this.noteFailure(session.appId, createRes);
+      return;
+    }
+    const cardId = parseCardId(createRes.stdout);
+    if (!cardId) {
+      this.noteFailure(session.appId, createRes);
+      return;
+    }
+    const replyRes = await this.options.invoke(
+      [
+        ...profileArgs(session.appId),
+        "api",
+        "POST",
+        `/open-apis/im/v1/messages/${session.messageId}/reply`,
+        "--as",
+        "bot",
+        "--data",
+        "-",
+        "--format",
+        "json"
+      ],
+      {
+        signal,
+        input: JSON.stringify(buildCardReplyPayload(cardId, randomUUID(), session.replyInThread))
+      }
+    ).catch(() => void 0);
+    if (!replyRes || !invokeSucceeded(replyRes)) {
+      if (replyRes) this.noteFailure(session.appId, replyRes);
+      return;
+    }
+    const cardMessageId = parseReplyMessageId(replyRes.stdout, session.chatId, session.messageId);
+    if (!cardMessageId) {
+      this.noteFailure(session.appId, replyRes);
+      return;
+    }
+    session.cardId = cardId;
+    session.cardMessageId = cardMessageId;
+    session.openedWithBody = isBody;
+    session.lastContent = initialContent;
+    session.lastSentAt = this.now();
+  }
+  async putContent(session, content, signal) {
+    if (!session.cardId || signal.aborted) return false;
+    const sequence = ++session.sequence;
+    const res = await this.options.invoke(
+      [
+        ...profileArgs(session.appId),
+        "api",
+        "PUT",
+        `/open-apis/cardkit/v1/cards/${session.cardId}/elements/${CARD_BODY_ELEMENT_ID}/content`,
+        "--as",
+        "bot",
+        "--data",
+        "-",
+        "--format",
+        "json"
+      ],
+      {
+        signal,
+        input: JSON.stringify(buildStreamContentPayload(content, sequence, randomUUID()))
+      }
+    ).catch(() => void 0);
+    if (!res || !invokeSucceeded(res) || !parseApiOk(res.stdout)) {
+      if (res) this.noteFailure(session.appId, res);
+      return false;
+    }
+    session.lastContent = content;
+    session.lastSentAt = this.now();
+    return true;
+  }
+  async closeStreamingMode(session, summary, signal) {
+    if (!session.cardId || signal.aborted) return false;
+    const sequence = ++session.sequence;
+    const res = await this.options.invoke(
+      [
+        ...profileArgs(session.appId),
+        "api",
+        "PATCH",
+        `/open-apis/cardkit/v1/cards/${session.cardId}/settings`,
+        "--as",
+        "bot",
+        "--data",
+        "-",
+        "--format",
+        "json"
+      ],
+      {
+        signal,
+        input: JSON.stringify(buildStreamCloseSettingsPayload(summary, sequence, randomUUID()))
+      }
+    ).catch(() => void 0);
+    if (!res || !invokeSucceeded(res) || !parseApiOk(res.stdout)) {
+      if (res) this.noteFailure(session.appId, res);
+      return false;
+    }
+    return true;
+  }
+  async recallCardMessage(session, signal) {
+    if (!session.cardMessageId || signal.aborted) return false;
+    const res = await this.options.invoke(
+      [
+        ...profileArgs(session.appId),
+        "api",
+        "DELETE",
+        `/open-apis/im/v1/messages/${session.cardMessageId}`,
+        "--as",
+        "bot",
+        "--format",
+        "json"
+      ],
+      { signal }
+    ).catch(() => void 0);
+    return Boolean(res && invokeSucceeded(res) && parseApiOk(res.stdout));
+  }
+  clearTimers(session) {
+    if (session.openTimer) {
+      clearTimeout(session.openTimer);
+      session.openTimer = void 0;
+    }
+    if (session.flushTimer) {
+      clearTimeout(session.flushTimer);
+      session.flushTimer = void 0;
+    }
+    session.pendingContent = void 0;
+    session.pendingAuthorize = void 0;
+  }
+  /**
+   * Called inside `sendSourceReply` after route, account, bot and Host authorization checks pass.
+   * - Returns `undefined` if no card opened (caller delivers a standard message reply).
+   * - Finalizes the open CardKit card in-place and returns `{ status: 'sent', receipt, format: 'markdown' }`.
+   */
+  async finalizeInReply(turnId, text, signal, authorize) {
+    if (!turnId) return void 0;
+    const session = this.sessions.get(turnId);
+    if (!session) return void 0;
+    this.clearTimers(session);
+    session.closed = true;
+    this.sessions.delete(turnId);
+    await session.queue.catch(() => void 0);
+    if (!session.cardId || !session.cardMessageId) return void 0;
+    if (!canRenderInCardKit(text) && !session.openedWithBody) {
+      await this.recallCardMessage(session, signal).catch(() => void 0);
+      return void 0;
+    }
+    try {
+      authorize();
+    } catch {
+      return void 0;
+    }
+    if (session.lastContent !== text) {
+      const updated = await this.putContent(session, text, signal);
+      if (!updated) return { status: "unknown" };
+    }
+    const closed = await this.closeStreamingMode(session, text, signal);
+    if (!closed) {
+      await this.closeStreamingMode(session, text, signal).catch(() => void 0);
+    }
+    return { status: "sent", receipt: session.cardMessageId, format: "markdown" };
+  }
+  /** Cleans up or recalls any open card when a turn settles without going through `finalizeInReply`. */
+  async onSettled(turnId, outcome, signal) {
+    const session = this.sessions.get(turnId);
+    if (!session) return;
+    this.clearTimers(session);
+    session.closed = true;
+    this.sessions.delete(turnId);
+    await session.queue.catch(() => void 0);
+    if (!session.cardId || !session.cardMessageId) return;
+    const effectiveSignal = signal ?? AbortSignal.timeout(BACKGROUND_TIMEOUT_MS);
+    if (!session.openedWithBody) {
+      const recalled = await this.recallCardMessage(session, effectiveSignal);
+      if (recalled) return;
+      const fallbackText = outcome === "review-pending" ? "回复草稿已生成，等待在 Latch 中审阅。" : outcome === "cancelled" ? "本次处理已取消。" : outcome === "failed" ? "本次处理未完成，请在 Latch 中查看。" : "本次处理已结束。";
+      await this.putContent(session, fallbackText, effectiveSignal);
+      await this.closeStreamingMode(session, fallbackText, effectiveSignal);
+      return;
+    }
+    if (outcome !== "replied") {
+      const note = outcome === "review-pending" ? "\n\n---\n*已转入 Latch 审阅*" : outcome === "cancelled" ? "\n\n---\n*本次回复已取消*" : "\n\n---\n*本次回复未完成，请在 Latch 中查看*";
+      const next = `${session.lastContent ?? ""}${note}`;
+      await this.putContent(session, next, effectiveSignal);
+      await this.closeStreamingMode(session, session.lastContent ?? "回复未完成", effectiveSignal);
+    } else {
+      await this.closeStreamingMode(session, session.lastContent ?? "回复完成", effectiveSignal);
+    }
+  }
+  dispose() {
+    this.disposed = true;
+    for (const session of this.sessions.values()) {
+      this.clearTimers(session);
+      session.closed = true;
+    }
+    this.sessions.clear();
+  }
+};
+
+// host/feedback.ts
+var TYPING_EMOJI = "Typing";
+var DONE_EMOJI = "DONE";
+var REACTION_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/u;
+var SCOPE_COOLDOWN_MS2 = 10 * 6e4;
+var RATE_COOLDOWN_MS2 = 15e3;
+var REACTION_TTL_MS = 30 * 6e4;
+var REACTION_TIMEOUT_MS = 8e3;
+function normalizeReactionMode(value) {
+  return value === "typing-only" || value === "off" ? value : "typing-done";
+}
+function parseReactionId(stdout) {
+  try {
+    const parsed = JSON.parse(stdout);
+    const ok = parsed?.ok === true || parsed?.code === 0;
+    const id = parsed?.data?.reaction_id;
+    return ok && typeof id === "string" && REACTION_ID_RE.test(id) ? id : void 0;
+  } catch {
+    return void 0;
+  }
+}
+var LarkFeedbackManager = class {
+  reactions = /* @__PURE__ */ new Map();
+  byMessage = /* @__PURE__ */ new Map();
+  reactionScopeBlockedUntil = /* @__PURE__ */ new Map();
+  reactionRateBlockedUntil = /* @__PURE__ */ new Map();
+  reactionScopeMissingApps = /* @__PURE__ */ new Set();
+  options;
+  streaming;
+  now;
+  disposed = false;
+  constructor(options) {
+    this.options = options;
+    this.now = options.now ?? Date.now;
+    this.streaming = new LarkStreamingCardManager({
+      enabled: options.streamingCards,
+      invoke: options.invoke,
+      ...options.cardOpenDelayMs !== void 0 ? { openDelayMs: options.cardOpenDelayMs } : {},
+      ...options.cardStreamThrottleMs !== void 0 ? { streamThrottleMs: options.cardStreamThrottleMs } : {},
+      now: this.now
+    });
+  }
+  diagnostics() {
+    return {
+      reactionMode: this.options.reactionMode,
+      streamingCards: this.options.streamingCards,
+      conversationFeedbackSupport: this.options.conversationFeedbackSupport,
+      ...this.reactionScopeMissingApps.size > 0 ? { reactionScopeMissing: true } : {},
+      ...this.streaming.hasScopeMissing() ? { cardkitScopeMissing: true } : {}
+    };
+  }
+  reactionBlocked(appId) {
+    const current = this.now();
+    return (this.reactionScopeBlockedUntil.get(appId) ?? 0) > current || (this.reactionRateBlockedUntil.get(appId) ?? 0) > current;
+  }
+  noteReactionFailure(appId, res) {
+    const kind = classifyLarkApiError(res);
+    if (kind === "scope-missing") {
+      this.reactionScopeMissingApps.add(appId);
+      this.reactionScopeBlockedUntil.set(appId, this.now() + SCOPE_COOLDOWN_MS2);
+    } else if (kind === "rate-limited") {
+      this.reactionRateBlockedUntil.set(appId, this.now() + RATE_COOLDOWN_MS2);
+    }
+  }
+  sweepExpired() {
+    const cutoff = this.now() - REACTION_TTL_MS;
+    for (const [turnId, entry] of this.reactions) {
+      if (entry.addedAt >= cutoff) continue;
+      this.reactions.delete(turnId);
+      if (this.byMessage.get(entry.messageKey) === turnId) this.byMessage.delete(entry.messageKey);
+      if (entry.reactionId && !entry.settled && !this.disposed) {
+        void this.deleteReaction(entry.appId, entry.messageId, entry.reactionId, AbortSignal.timeout(REACTION_TIMEOUT_MS));
+      }
+    }
+  }
+  serial(entry, work) {
+    const next = entry.queue.catch(() => void 0).then(work);
+    entry.queue = next.catch(() => void 0);
+    return next;
+  }
+  async postReaction(appId, messageId, emojiType, signal) {
+    if (this.disposed || this.reactionBlocked(appId) || signal.aborted) return void 0;
+    const res = await this.options.invoke(
+      [
+        ...profileArgs(appId),
+        "api",
+        "POST",
+        `/open-apis/im/v1/messages/${messageId}/reactions`,
+        "--as",
+        "bot",
+        "--data",
+        "-",
+        "--format",
+        "json"
+      ],
+      {
+        signal,
+        input: JSON.stringify({ reaction_type: { emoji_type: emojiType } })
+      }
+    ).catch(() => void 0);
+    if (!res || !invokeSucceeded(res)) {
+      if (res) this.noteReactionFailure(appId, res);
+      return void 0;
+    }
+    const id = parseReactionId(res.stdout);
+    if (!id) this.noteReactionFailure(appId, res);
+    return id;
+  }
+  async deleteReaction(appId, messageId, reactionId, signal) {
+    if (this.reactionBlocked(appId) || signal.aborted) return;
+    const res = await this.options.invoke(
+      [
+        ...profileArgs(appId),
+        "api",
+        "DELETE",
+        `/open-apis/im/v1/messages/${messageId}/reactions/${reactionId}`,
+        "--as",
+        "bot",
+        "--format",
+        "json"
+      ],
+      { signal }
+    ).catch(() => void 0);
+    if (res && !invokeSucceeded(res)) this.noteReactionFailure(appId, res);
+  }
+  startTyping(turnId, target, signal) {
+    if (this.disposed || this.options.reactionMode === "off") return Promise.resolve();
+    this.sweepExpired();
+    if (!validAppId(target.app) || !validMessageId(target.message)) return Promise.resolve();
+    const appId = target.app.trim();
+    const messageId = target.message.trim();
+    if (this.reactionBlocked(appId)) return Promise.resolve();
+    if (this.reactions.has(turnId)) return Promise.resolve();
+    const messageKey = `${appId}:${messageId}`;
+    const entry = {
+      turnId,
+      messageKey,
+      appId,
+      messageId,
+      addedAt: this.now(),
+      settled: false,
+      doneAdded: false,
+      queue: Promise.resolve()
+    };
+    this.reactions.set(turnId, entry);
+    this.byMessage.set(messageKey, turnId);
+    return this.serial(entry, async () => {
+      if (this.disposed || entry.settled) return;
+      const id = await this.postReaction(appId, messageId, TYPING_EMOJI, signal ?? AbortSignal.timeout(REACTION_TIMEOUT_MS));
+      if (id) entry.reactionId = id;
+    });
+  }
+  settleReaction(turnId, addDone, signal) {
+    const entry = this.reactions.get(turnId);
+    if (!entry) return Promise.resolve();
+    return this.serial(entry, async () => {
+      if (entry.settled && (!addDone || entry.doneAdded)) return;
+      entry.settled = true;
+      const effectiveSignal = signal ?? AbortSignal.timeout(REACTION_TIMEOUT_MS);
+      if (entry.reactionId) {
+        const reactionId = entry.reactionId;
+        entry.reactionId = void 0;
+        await this.deleteReaction(entry.appId, entry.messageId, reactionId, effectiveSignal);
+      }
+      if (addDone && this.options.reactionMode === "typing-done" && !entry.doneAdded) {
+        entry.doneAdded = true;
+        await this.postReaction(entry.appId, entry.messageId, DONE_EMOJI, effectiveSignal);
+      }
+      this.reactions.delete(turnId);
+      if (this.byMessage.get(entry.messageKey) === turnId) this.byMessage.delete(entry.messageKey);
+    });
+  }
+  /** Handles one Host-emitted turn-feedback event (`registerFeedbackHandler`). Never throws. */
+  async handle(event) {
+    if (this.disposed) return;
+    try {
+      switch (event.phase) {
+        case "accepted":
+          this.streaming.onAccepted(event.turnId, event.target, event.directReply);
+          await this.startTyping(event.turnId, event.target, event.signal);
+          return;
+        case "working":
+        case "waiting-input":
+          this.streaming.onWorking(event.turnId, event.target, event.directReply, event.activity ?? "正在思考…");
+          return;
+        case "streaming":
+          if (event.directReply && event.text) {
+            this.streaming.onStreaming(event.turnId, event.target, event.text, event.signal, event.authorize);
+          }
+          return;
+        case "settled": {
+          const outcome = event.outcome ?? "no-reply";
+          await Promise.all([
+            this.streaming.onSettled(event.turnId, outcome, event.signal),
+            this.settleReaction(event.turnId, outcome === "replied", event.signal)
+          ]);
+          return;
+        }
+      }
+    } catch {
+    }
+  }
+  /**
+   * Fallback for older Latch Hosts without `conversationFeedback`: adds `Typing` right after an accepted,
+   * non-held, non-replayed source-reply trigger.
+   */
+  onLegacyAccepted(target) {
+    if (this.options.conversationFeedbackSupport || this.disposed) return;
+    if (!validAppId(target.app) || !validMessageId(target.message)) return;
+    const key = `legacy:${target.app.trim()}:${target.message.trim()}`;
+    void this.startTyping(key, target);
+  }
+  /**
+   * Finalizes an open CardKit 2.0 streaming card inside `sendSourceReply` before falling back to normal send.
+   */
+  finalizeReplyCard(turnId, text, signal, authorize) {
+    return this.streaming.finalizeInReply(turnId, text, signal, authorize);
+  }
+  /**
+   * Called immediately after `sendSourceReply` confirms a message was sent.
+   * Swaps any active `Typing` reaction to `DONE`, or adds `DONE` directly for later human-approved review replies.
+   */
+  async onReplyDelivered(turnId, target) {
+    if (this.disposed || this.options.reactionMode === "off") return;
+    if (!validAppId(target.app) || !validMessageId(target.message)) return;
+    const appId = target.app.trim();
+    const messageId = target.message.trim();
+    const messageKey = `${appId}:${messageId}`;
+    const trackedId = (turnId && this.reactions.has(turnId) ? turnId : void 0) ?? this.byMessage.get(messageKey);
+    if (trackedId) {
+      await this.settleReaction(trackedId, true);
+      return;
+    }
+    if (this.options.reactionMode === "typing-done") {
+      await this.postReaction(appId, messageId, DONE_EMOJI, AbortSignal.timeout(REACTION_TIMEOUT_MS));
+    }
+  }
+  /** Best-effort cleanup of timers and any dangling `Typing` reactions on plugin disable/reload. */
+  async dispose() {
+    this.disposed = true;
+    this.streaming.dispose();
+    const active = [...this.reactions.values()];
+    this.reactions.clear();
+    this.byMessage.clear();
+    await Promise.allSettled(
+      active.map(async (entry) => {
+        await entry.queue.catch(() => void 0);
+        if (entry.reactionId && !entry.settled) {
+          await this.deleteReaction(entry.appId, entry.messageId, entry.reactionId, AbortSignal.timeout(1500));
+        }
+      })
+    );
+  }
+};
 
 // host/source-reply.ts
 import { createHash as createHash3 } from "node:crypto";
@@ -841,7 +1577,7 @@ function sourceReply(item, route, conversationReplies = false, conversationDefau
     }
   };
 }
-async function sendSourceReply({ target, text, operationId: operationId2, signal, authorize }, currentRoute, invoke, format = "auto") {
+async function sendSourceReply({ target, text, operationId: operationId2, turnId, signal, authorize }, currentRoute, invoke, format = "auto", hooks) {
   const route = currentRoute();
   const matchesRoute = (now) => now?.enabled && now.sourceReply === true && now.id === target.route && routeHash(now) === target.routeHash;
   if (!route || !matchesRoute(route) || !validMessageId(target.message) || !validChatId(target.chat) || !validOpenId(target.bot) || !text.trim() || text.length > 4e3 || signal.aborted || !/^[A-Za-z0-9_-]{1,50}$/u.test(operationId2)) return { status: "unavailable" };
@@ -856,6 +1592,18 @@ async function sendSourceReply({ target, text, operationId: operationId2, signal
     authorize();
   } catch {
     return { status: "unavailable" };
+  }
+  if (hooks?.finalizeCard) {
+    try {
+      const finalized = await hooks.finalizeCard(turnId, text, signal, authorize);
+      if (finalized) {
+        if (finalized.status === "sent") {
+          void Promise.resolve(hooks.onDelivered?.(turnId, target)).catch(() => void 0);
+        }
+        return finalized;
+      }
+    } catch {
+    }
   }
   try {
     const { msg_type, content, format: sentAs } = messageBody(text, format);
@@ -876,6 +1624,7 @@ async function sendSourceReply({ target, text, operationId: operationId2, signal
       const response = JSON.parse(result.stdout);
       const receipt = response?.data?.message_id;
       if (response?.ok === true && typeof receipt === "string" && validMessageId(receipt) && receipt !== target.message && response.data?.chat_id === target.chat) {
+        void Promise.resolve(hooks?.onDelivered?.(turnId, target)).catch(() => void 0);
         return { status: "sent", receipt, format: sentAs };
       }
     }
@@ -889,8 +1638,10 @@ var COMMAND_TIMEOUT_MS = 2e4;
 var PROBE_TIMEOUT_MS = 5e3;
 var STATUS_CACHE_TTL_MS = 2e4;
 var OUTPUT_BYTES = 128 * 1024;
-var POLL_INTERVAL_MS = 1500;
-var INITIAL_POLL_MS = 200;
+var LONG_POLL_WAIT_MS = 15e3;
+var LONG_POLL_FETCH_TIMEOUT_MS = 25e3;
+var POLL_BACKOFF_MS = 1500;
+var INITIAL_POLL_MS = 60;
 var MAX_DELIVERED_CACHE = 2048;
 function recordOf(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -1028,6 +1779,18 @@ function resolveToolProfile(raw, fallback) {
   if (!clean) throw new Error("profile 名称格式无效，只允许字母、数字、点、下划线与连字符。");
   return clean;
 }
+function sleep(ms, signal) {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
 function profileTag(profile) {
   return profile ? `（档案 ${profile}）` : "";
 }
@@ -1040,19 +1803,36 @@ var host_default = defineHostModule({
     const conversationReplies = context.agents?.conversationReplies === true && context.agents?.conversationReplyTiming === true;
     const larkConversationDefaults = conversationReplies && sourceReplySupport && context.agents?.larkConversationDefaults === true;
     const conversationDecisions = sourceReplySupport && context.agents?.conversationDecisions === true;
+    const conversationFeedbackSupport = sourceReplySupport && context.agents?.conversationFeedback === true && typeof context.agents?.registerFeedbackHandler === "function";
+    const reactionMode = normalizeReactionMode(context.settings.get("reactionFeedback"));
+    const streamingCards = context.settings.get("streamingCards") !== false;
     const routes = resolveRoutes((key) => context.settings.get(key), larkConversationDefaults);
     const enabledRoutes = routes.filter((route) => route.enabled);
     const bridgeTargets = buildBridgeTargets(enabledRoutes.filter((route) => !route.sourceReply || sourceReplySupport));
     const legacyProfile = validProfile(context.settings.get("profile"));
     const routeProfiles = [...new Set(routes.map((route) => route.profile).filter((p) => Boolean(p)))];
     const defaultToolProfile = legacyProfile ?? (routeProfiles.length === 1 && routes.every((r) => r.profile === routeProfiles[0]) ? routeProfiles[0] : void 0);
+    const invokeRaw = (args, options) => runLark((name) => context.findCommand(name), home, void 0, args, options);
+    const feedback = new LarkFeedbackManager({
+      reactionMode,
+      streamingCards,
+      conversationFeedbackSupport,
+      invoke: invokeRaw
+    });
     const deliver = (input, format) => sendSourceReply(
       input,
       () => context.settings.get("inboundEnabled") === true ? resolveRoutes((key) => context.settings.get(key), larkConversationDefaults).find((route) => route.id === input.target.route) : void 0,
-      (args, options) => runLark((name) => context.findCommand(name), home, void 0, args, options),
-      format
+      invokeRaw,
+      format ?? "auto",
+      format === "literal" ? void 0 : {
+        finalizeCard: (turnId, text, signal, authorize) => feedback.finalizeReplyCard(turnId, text, signal, authorize),
+        onDelivered: (turnId, target) => feedback.onReplyDelivered(turnId, target)
+      }
     );
     context.agents?.registerReplyHandler?.((input) => deliver(input), { outboundTools: ["lark_reply_message", "lark_send_message"] });
+    if (conversationFeedbackSupport) {
+      context.agents?.registerFeedbackHandler?.((event) => feedback.handle(event));
+    }
     let lastTrigger;
     let configSynced = false;
     const deliveredKeys = /* @__PURE__ */ new Set();
@@ -1089,14 +1869,21 @@ var host_default = defineHostModule({
       configSynced = true;
     }
     async function pollOnce() {
-      if (!context.service) return;
+      if (!context.service) return false;
       const conn = context.service("bridge");
-      if (!conn || conn.state !== "running" || !conn.token) return;
+      if (!conn || conn.state !== "running" || !conn.token) return false;
       if (!configSynced) {
         await syncBridgeConfig(conn, controller.signal).catch(() => void 0);
       }
-      if (!inboundEnabled || enabledRoutes.length === 0 || !context.agents) return;
-      const pulled = await bridgeJson(conn, "POST", "/events/pull", { limit: 4, leaseIds: true }, controller.signal);
+      if (!inboundEnabled || enabledRoutes.length === 0 || !context.agents) return false;
+      const pullSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(LONG_POLL_FETCH_TIMEOUT_MS)]);
+      const pulled = await bridgeJson(
+        conn,
+        "POST",
+        "/events/pull",
+        { limit: 8, leaseIds: true, waitMs: LONG_POLL_WAIT_MS },
+        pullSignal
+      );
       const items = Array.isArray(pulled.events) ? pulled.events : [];
       for (const item of items) {
         if (controller.signal.aborted) break;
@@ -1137,17 +1924,20 @@ var host_default = defineHostModule({
               ...reply ? { reply } : {}
             });
             rememberDelivered(deliveryKey);
+            if (!conversationFeedbackSupport && reply && result.status !== "held" && !result.replayed) {
+              feedback.onLegacyAccepted(reply.target);
+            }
             lastTrigger = {
               at: (/* @__PURE__ */ new Date()).toISOString(),
               ok: true,
               routeId: route.id,
               agentId: route.agentId,
               ...route.profile ? { profile: route.profile } : {},
-              sessionId: result.sessionId,
-              message: result.replayed ? "已重放原事件" : result.created ? "已开启新话题会话" : "已续聊原话题会话"
+              ...result.sessionId ? { sessionId: result.sessionId } : {},
+              message: result.status === "held" ? "等待所有者决定是否接入" : result.replayed ? "已重放原事件" : result.created ? "已开启新话题会话" : "已续聊原话题会话"
             };
           } catch (cause) {
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted) return true;
             const message = cleanText(cause instanceof Error ? cause.message : "触发失败", 200) || "触发失败";
             const retry = shouldRetryTrigger(cause);
             if (retry) anyRetryable = true;
@@ -1162,33 +1952,35 @@ var host_default = defineHostModule({
             };
           }
         }
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) return true;
         await bridgeJson(conn, "POST", "/events/ack", { ...ack, requeue: anyRetryable }, controller.signal).catch(() => void 0);
       }
+      return true;
     }
     const initialConn = context.service?.("bridge");
     if (initialConn?.state === "running" && initialConn.token) {
       void syncBridgeConfig(initialConn, controller.signal).catch(() => void 0);
     }
     if (inboundEnabled && enabledRoutes.length > 0 && context.agents && context.service) {
-      let running = false;
-      const tick = () => {
-        if (running || controller.signal.aborted) return;
-        running = true;
-        void pollOnce().catch(() => void 0).finally(() => {
-          running = false;
-        });
+      const runLoop = async () => {
+        await sleep(INITIAL_POLL_MS, controller.signal);
+        while (!controller.signal.aborted) {
+          let active = false;
+          try {
+            active = await pollOnce();
+          } catch {
+            active = false;
+          }
+          if (controller.signal.aborted) break;
+          if (!active) await sleep(POLL_BACKOFF_MS, controller.signal);
+        }
       };
-      const initialTimer = setTimeout(tick, INITIAL_POLL_MS);
-      const timer = setInterval(tick, POLL_INTERVAL_MS);
-      context.onDispose(() => {
-        controller.abort();
-        clearTimeout(initialTimer);
-        clearInterval(timer);
-      });
-    } else {
-      context.onDispose(() => controller.abort());
+      void runLoop();
     }
+    context.onDispose(async () => {
+      controller.abort();
+      await feedback.dispose();
+    });
     let cachedInspection;
     let inflightInspection;
     context.registerMethod({
@@ -1241,6 +2033,8 @@ var host_default = defineHostModule({
           ...conversationReplies ? { conversationReplies: true } : {},
           ...larkConversationDefaults ? { larkConversationDefaults: true } : {},
           ...decisions ? { conversationDecisions: true } : {},
+          conversationFeedbackSupport,
+          feedback: feedback.diagnostics(),
           agents: agents2,
           ...lastTrigger ? { lastTrigger } : {}
         };
@@ -1260,7 +2054,7 @@ var host_default = defineHostModule({
         const agentId = (recordOf(input) ? validAgentId(input.agentId) : void 0) ?? fallbackRoute?.agentId;
         if (!agentId) throw new Error("请先添加一条路由或选择目标个人 Agent。");
         const testProfile = (recordOf(input) && input.profile !== void 0 ? validProfile(input.profile) : void 0) ?? fallbackRoute?.profile;
-        const id = randomUUID().slice(0, 12);
+        const id = randomUUID2().slice(0, 12);
         const result = await context.agents.trigger({
           requestId: `lark-test:${id}`,
           agentId,
@@ -1450,7 +2244,7 @@ var host_default = defineHostModule({
           args.message_id.trim(),
           ...body.flags,
           "--idempotency-key",
-          randomUUID()
+          randomUUID2()
         ];
         if (args.reply_in_thread === true) cliArgs.push("--reply-in-thread");
         const res = await runLark((name) => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: body.input });
@@ -1501,7 +2295,7 @@ var host_default = defineHostModule({
         const chosenProfile = resolveToolProfile(args.profile, defaultToolProfile);
         const body = toolMessageBody(text, args.format === "markdown" ? "markdown" : "text");
         const destination = hasChat ? ["--chat-id", args.chat_id.trim()] : ["--user-id", args.user_id.trim()];
-        const cliArgs = ["im", "+messages-send", "--as", as, ...destination, ...body.flags, "--idempotency-key", randomUUID()];
+        const cliArgs = ["im", "+messages-send", "--as", as, ...destination, ...body.flags, "--idempotency-key", randomUUID2()];
         const res = await runLark((name) => context.findCommand(name), home, chosenProfile, cliArgs, { signal, input: body.input });
         return {
           text: formatCliOutput(res.stdout, res.stderr, res.code, res.timedOut),
