@@ -70,6 +70,7 @@ What else Latch offers a plugin (see [lark](plugins/lark/) for settings, methods
 - **Host methods for the plugin's own pages.** `context.registerMethod({ name, access, local, timeoutMs, run })` registers a method that the plugin's pages call with `latch.plugin.call(name, input)` when they list the name in the `plugin.methods` capability. Input and result are JSON.
 - **Its own settings in a page.** The `plugin.settings` capability lets a page read the plugin's settings and status (`read`) and also change its non-secret, non-path settings, open Latch's own editor for a secret or a path, restart its services and open its sign-in (`write`).
 - **A settings page.** A page with `placement: "settings"` appears at the top of the plugin's details in **Settings › Plugins** rather than in the list of apps, at most one per plugin.
+- **A session sidebar panel page.** A page with `placement: "panel"` opens from **+** in the session right-hand sidebar instead of **Apps**, runs in the same isolated frame as other format 2 pages, and stays focused on visualization and read-only/interactive session workflows while configuration stays in the settings page.
 - **Wired at install.** The model services (`modelServices`, `services[].offers`) and Harnesses (`harnesses`) a manifest offers are set up when the plugin is applied, with one confirmation on the Mac that lists each of them.
 
 ## Catalog entries

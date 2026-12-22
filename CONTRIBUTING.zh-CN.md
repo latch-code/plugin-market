@@ -70,6 +70,7 @@ Latch 还为插件提供以下能力（本仓库中的 [lark](plugins/lark/) 已
 - **给自己页面的 Host 方法。** `context.registerMethod({ name, access, local, timeoutMs, run })` 注册的方法，插件的页面在 `plugin.methods` 能力中列出名字后用 `latch.plugin.call(name, input)` 调用。输入与结果都是 JSON。
 - **在页面里管理自己的设置。** `plugin.settings` 能力让页面读取插件的设置与状态（`read`），另可修改普通设置（秘密与路径除外）、打开 Latch 自己的秘密或路径编辑框、重启插件的服务、打开登录（`write`）。
 - **设置页。** `placement: "settings"` 的页面显示在「设置 › 插件」中该插件详情的顶部，不列在应用中，每个插件至多一个。
+- **会话侧栏页面。** `placement: "panel"` 的页面在会话右侧栏「＋」菜单与页签中打开、不列在应用中，运行在与格式 2 应用页相同的隔离框内，聚焦可视化与会话伴随交互，配置与凭据管理留在设置页。
 - **安装时接好。** 声明提供的模型服务（`modelServices`、`services[].offers`）与 Harness（`harnesses`）在应用插件时一起接好，只需在 Mac 上确认一次，确认单逐项列出。
 
 ## 目录清单条目
