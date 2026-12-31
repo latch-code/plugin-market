@@ -45,6 +45,19 @@ export interface InsightsVitals {
   }
 }
 
+export type InsightsToolKind = 'read' | 'edit' | 'delete' | 'move' | 'search' | 'execute' | 'think' | 'fetch' | 'other'
+
+export type InsightsStepMilestone = 'spike' | 'compacted' | 'slow' | 'failed' | 'reset'
+
+export interface InsightsStepAction {
+  kind: InsightsToolKind
+  label: string
+  failed?: true
+  durationMs?: number
+  bytes?: number
+  toolRef?: string
+}
+
 export interface InsightsWindowStep {
   sequence: number
   at: string
@@ -61,9 +74,9 @@ export interface InsightsWindowStep {
   toolCalls?: number
   freshContext?: true
   compacted?: true
+  milestone?: InsightsStepMilestone
+  actions?: readonly InsightsStepAction[]
 }
-
-export type InsightsToolKind = 'read' | 'edit' | 'delete' | 'move' | 'search' | 'execute' | 'think' | 'fetch' | 'other'
 
 export interface InsightsToolDetail extends ContextPanelToolCount {
   kind: InsightsToolKind
@@ -103,6 +116,7 @@ export interface InsightsFileEntry {
   path: string
   ext?: string
   reads: number
+  redundantReads?: number
   writes: number
   searches: number
   addedLines: number
@@ -134,6 +148,98 @@ export interface InsightsSubagent {
   toolRef?: string
 }
 
+export interface InsightsPhaseSlice {
+  kind: 'model' | 'reasoning' | 'tool' | 'failed' | 'wait'
+  durationMs: number
+  share: number
+  label?: string
+  turn?: ContextPanelTurn
+  toolRef?: string
+}
+
+export interface InsightsRepeatedFile {
+  path: string
+  reads: number
+  redundantReads: number
+  fileRef?: string
+  toolRef?: string
+}
+
+export interface InsightsDiagnostics {
+  acquisition: {
+    filesRead: number
+    filesModified: number
+    readCalls: number
+    writeCalls: number
+    searchCalls: number
+    redundantReads: number
+    repeatedFiles: readonly InsightsRepeatedFile[]
+    failedLookups: number
+    failedLookupRef?: string
+  }
+  execution: {
+    settledCalls: number
+    succeededCalls: number
+    failedCalls: number
+    maxFailureStreak: number
+    recoveredStreaks: number
+    unresolvedFailure?: true
+    streakRef?: string
+    unresolvedRef?: string
+    slowCalls: number
+    longestCallMs: number
+    slowestRef?: string
+  }
+  hygiene: {
+    activeFromTurn?: number
+    activeBytes: number
+    noiseBytes: number
+    largestToolBytes: number
+    largestToolLines?: number
+    largestToolLabel?: string
+    largestToolRef?: string
+    cacheHitRatio?: number
+    reasoningOutputRatio?: number
+    largestSpikeSeq?: number
+    largestSpikeTokens?: number
+    largestSpikeTurn?: ContextPanelTurn
+  }
+}
+
+export type InsightsAnatomyCategoryId =
+  | 'toolOutputs'
+  | 'toolSchemas'
+  | 'reasoning'
+  | 'assistant'
+  | 'userAndRefs'
+  | 'instructionsAndSkills'
+
+export interface InsightsAnatomyItem {
+  id: string
+  label: string
+  bytes: number
+  lines?: number
+  status?: 'ok' | 'failed' | 'redundant'
+  turn?: ContextPanelTurn
+  toolRef?: string
+  fileRef?: string
+}
+
+export interface InsightsAnatomyCategory {
+  id: InsightsAnatomyCategoryId
+  bytes: number
+  items: number
+  noiseBytes?: number
+  entries: readonly InsightsAnatomyItem[]
+}
+
+export interface InsightsAnatomy {
+  activeFromTurn?: number
+  totalBytes: number
+  noiseBytes: number
+  categories: readonly InsightsAnatomyCategory[]
+}
+
 export interface InsightsContext extends Omit<SessionContext, 'steps'> {
   steps: InsightsStep[]
   windowSteps?: readonly InsightsWindowStep[]
@@ -142,6 +248,9 @@ export interface InsightsContext extends Omit<SessionContext, 'steps'> {
   files?: InsightsFiles
   subagents?: readonly InsightsSubagent[]
   vitals?: InsightsVitals
+  diagnostics?: InsightsDiagnostics
+  anatomy?: InsightsAnatomy
+  timelineRibbon?: readonly InsightsPhaseSlice[]
   loadingOlder?: true
 }
 

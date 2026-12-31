@@ -6,6 +6,7 @@ import type { InsightsContext } from '../src/types.ts'
 import {
   categoryParts,
   formatters,
+  layoutTreemapRects,
   partColor,
   requestColumn,
   stepColumns,
@@ -243,13 +244,97 @@ test('ContextInsights keeps hook call order invariant across empty, standard, co
     },
     files: {
       totalFiles: 1,
-      reads: 0,
+      reads: 3,
       writes: 1,
       searches: 0,
       images: 0,
       addedLines: 4,
       removedLines: 1,
-      entries: [{ path: 'src/app.ts', ext: 'ts', reads: 0, writes: 1, searches: 0, addedLines: 4, removedLines: 1, fileRef: 'f1' }],
+      entries: [
+        {
+          path: 'src/app.ts',
+          ext: 'ts',
+          reads: 3,
+          redundantReads: 2,
+          writes: 1,
+          searches: 0,
+          addedLines: 4,
+          removedLines: 1,
+          fileRef: 'f1',
+        },
+      ],
     },
+    diagnostics: {
+      acquisition: {
+        filesRead: 1,
+        filesModified: 1,
+        readCalls: 3,
+        writeCalls: 1,
+        searchCalls: 0,
+        redundantReads: 2,
+        repeatedFiles: [{ path: 'src/app.ts', reads: 3, redundantReads: 2, fileRef: 'f1' }],
+        failedLookups: 0,
+      },
+      execution: {
+        settledCalls: 4,
+        succeededCalls: 4,
+        failedCalls: 0,
+        maxFailureStreak: 0,
+        recoveredStreaks: 0,
+        slowCalls: 0,
+        longestCallMs: 500,
+      },
+      hygiene: {
+        activeBytes: 4_800,
+        noiseBytes: 1_200,
+        largestToolBytes: 3_600,
+        largestToolLines: 84,
+        largestToolRef: 't1',
+      },
+    },
+    anatomy: {
+      totalBytes: 4_800,
+      noiseBytes: 1_200,
+      categories: [
+        {
+          id: 'toolOutputs',
+          bytes: 3_600,
+          items: 2,
+          noiseBytes: 1_200,
+          entries: [{ id: 'tr-1', label: 'git status', bytes: 3_600, lines: 84, status: 'ok', toolRef: 't1' }],
+        },
+        {
+          id: 'userAndRefs',
+          bytes: 1_200,
+          items: 1,
+          entries: [{ id: 'u-1', label: '#1', bytes: 1_200, lines: 3 }],
+        },
+      ],
+    },
+    timelineRibbon: [
+      { kind: 'reasoning', durationMs: 400, share: 0.4 },
+      { kind: 'tool', durationMs: 600, share: 0.6, toolRef: 't1' },
+    ],
   })
+})
+
+test('layoutTreemapRects partitions 100x100 percentage space without gaps, overlaps, or NaN bounds', () => {
+  assert.deepEqual(layoutTreemapRects([]), [])
+  const blocks = [
+    { id: 'a', bytes: 48_000 },
+    { id: 'b', bytes: 24_000 },
+    { id: 'c', bytes: 12_000 },
+    { id: 'd', bytes: 8_000 },
+    { id: 'e', bytes: 4_000 },
+  ]
+  const rects = layoutTreemapRects(blocks)
+  assert.equal(rects.length, blocks.length)
+  let areaSum = 0
+  for (const r of rects) {
+    assert.ok(Number.isFinite(r.x) && Number.isFinite(r.y) && Number.isFinite(r.w) && Number.isFinite(r.h))
+    assert.ok(r.x >= -1e-9 && r.y >= -1e-9 && r.w > 0 && r.h > 0)
+    assert.ok(r.x + r.w <= 100 + 1e-6 && r.y + r.h <= 100 + 1e-6)
+    areaSum += r.w * r.h
+  }
+  assert.ok(Math.abs(areaSum - 10_000) < 1e-4, `expected total area 10000, got ${areaSum}`)
 })

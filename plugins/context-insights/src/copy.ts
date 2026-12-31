@@ -186,8 +186,65 @@ export interface Copy {
   opReads: Counted
   opWrites: Counted
   opSearches: Counted
+  opRedundant: Counted
+  filterRedundant: string
   moreFiles: Counted
   subagentStatus: Record<InsightsSubagent['status'], string>
+  diagnosticsTitle: string
+  diagAcquisition: string
+  diagExecution: string
+  diagHygiene: string
+  filesTouchSummary(readFiles: string, modFiles: string): string
+  opsTouchSummary(reads: string, writes: string): string
+  searchCount: Counted
+  zeroRedundant: string
+  redundantReadsCount: Counted
+  failedLookupsCount: Counted
+  firstTryRate(rate: string, ok: string, total: string): string
+  allFirstTry: string
+  unresolvedFail: string
+  failStreak: Counted
+  selfHealed: Counted
+  jumpFailure: string
+  slowSummary(n: string, maxText: string): string
+  effectivePayloadRate(rate: string): string
+  cleanPayload: string
+  noisePayload(bytesText: string): string
+  largestSingleOutput(bytesText: string): string
+  lineCount: Counted
+  thinkingShare(rate: string): string
+  anatomyTitle: string
+  anatomyBasis: string
+  activeSinceTurn: Counted
+  viewTreemap: string
+  viewTree: string
+  catToolOutputs: string
+  catToolSchemas: string
+  catReasoning: string
+  catAssistant: string
+  catUserAndRefs: string
+  catInstructions: string
+  entryAgentBrief: string
+  entryInstructions: string
+  entrySkills: string
+  entrySchemas: Counted
+  otherEntries: Counted
+  itemCount: Counted
+  statusFailed: string
+  statusRedundant: string
+  locateInChat: string
+  openFilePreview: string
+  phaseRibbonLabel: string
+  phaseStart: string
+  totalShort: string
+  failedToolTime: string
+  milestoneSpike: Counted
+  milestoneCompacted: Counted
+  milestoneSlow: Counted
+  milestoneFailed: Counted
+  milestoneReset: Counted
+  stepActionsLabel: string
+  turnShort: Counted
 }
 
 export const copy: Record<'zh-CN' | 'en', Copy> = {
@@ -399,6 +456,8 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
     opReads: n => `读 ${n}`,
     opWrites: n => `改 ${n}`,
     opSearches: n => `搜 ${n}`,
+    opRedundant: n => `重复 ×${n}`,
+    filterRedundant: '重复读',
     moreFiles: n => `其余 ${n} 项文件记录`,
     subagentStatus: {
       running: '运行中',
@@ -408,6 +467,61 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
       cancelled: '已取消',
       unknown: '未知',
     },
+    diagnosticsTitle: '执行质量与信息获取',
+    diagAcquisition: '信息获取',
+    diagExecution: '执行闭环',
+    diagHygiene: '载荷信噪比',
+    filesTouchSummary: (readFiles, modFiles) => `读 ${readFiles} 文件 · 改 ${modFiles} 文件`,
+    opsTouchSummary: (reads, writes) => `读取 ${reads} 次 · 修改 ${writes} 次`,
+    searchCount: n => `搜 ${n} 次`,
+    zeroRedundant: '零重复读取',
+    redundantReadsCount: n => `重复读取 ${n} 次`,
+    failedLookupsCount: n => `检索失败 ${n} 次`,
+    firstTryRate: (rate, ok, total) => `成功率 ${rate}（${ok}/${total}）`,
+    allFirstTry: '全程一次通过',
+    unresolvedFail: '末尾失败未恢复',
+    failStreak: n => `连续失败 ${n} 次`,
+    selfHealed: n => `${n} 次失败已自愈`,
+    jumpFailure: '查看失败点',
+    slowSummary: (n, maxText) => `慢调用 ${n} 次 · 最慢 ${maxText}`,
+    effectivePayloadRate: rate => `有效载荷 ${rate}`,
+    cleanPayload: '无报错与重复载荷',
+    noisePayload: bytesText => `冗余与报错 ${bytesText}`,
+    largestSingleOutput: bytesText => `最大单条 ${bytesText}`,
+    lineCount: n => `${n} 行`,
+    thinkingShare: rate => `思考占输出 ${rate}`,
+    anatomyTitle: '上下文载荷解剖',
+    anatomyBasis: '当前上下文对话载荷 · UTF-8',
+    activeSinceTurn: n => `自第 ${n} 轮重置起`,
+    viewTreemap: '面积图',
+    viewTree: '分类树',
+    catToolOutputs: '工具输出',
+    catToolSchemas: '工具定义',
+    catReasoning: '思考推理',
+    catAssistant: 'Agent 回复',
+    catUserAndRefs: '用户消息与引用',
+    catInstructions: '指令与技能',
+    entryAgentBrief: 'Agent 指令',
+    entryInstructions: '系统指令',
+    entrySkills: '已启用技能',
+    entrySchemas: n => `${n} 项工具定义`,
+    otherEntries: n => `其余 ${n} 项`,
+    itemCount: n => `${n} 项`,
+    statusFailed: '失败',
+    statusRedundant: '重复读取',
+    locateInChat: '定位到对话',
+    openFilePreview: '查看文件',
+    phaseRibbonLabel: '时序执行带',
+    phaseStart: '0s',
+    totalShort: '总计',
+    failedToolTime: '失败调用',
+    milestoneSpike: n => `最大增长 #${n}`,
+    milestoneCompacted: n => `已压缩 #${n}`,
+    milestoneSlow: n => `最慢 #${n}`,
+    milestoneFailed: n => `失败 #${n}`,
+    milestoneReset: n => `重置 #${n}`,
+    stepActionsLabel: '本步执行动作',
+    turnShort: n => `T${n}`,
   },
   en: {
     unavailable: 'Context statistics require a newer version of Latch. Update Latch to view them.',
@@ -617,6 +731,8 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
     opReads: n => `R ${n}`,
     opWrites: n => `W ${n}`,
     opSearches: n => `S ${n}`,
+    opRedundant: n => `Re-read ×${n}`,
+    filterRedundant: 'Re-read',
     moreFiles: (n, count) => `${n} more file ${count === 1 ? 'entry' : 'entries'}`,
     subagentStatus: {
       running: 'Running',
@@ -626,5 +742,60 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
       cancelled: 'Cancelled',
       unknown: 'Unknown',
     },
+    diagnosticsTitle: 'Execution quality & signal acquisition',
+    diagAcquisition: 'Signal acquisition',
+    diagExecution: 'Execution loop',
+    diagHygiene: 'Payload signal-to-noise',
+    filesTouchSummary: (readFiles, modFiles) => `Read ${readFiles} files · Edited ${modFiles}`,
+    opsTouchSummary: (reads, writes) => `${reads} reads · ${writes} edits`,
+    searchCount: (n, count) => `${n} ${count === 1 ? 'search' : 'searches'}`,
+    zeroRedundant: 'No redundant reads',
+    redundantReadsCount: (n, count) => `${n} redundant ${count === 1 ? 're-read' : 're-reads'}`,
+    failedLookupsCount: (n, count) => `${n} failed ${count === 1 ? 'lookup' : 'lookups'}`,
+    firstTryRate: (rate, ok, total) => `Success ${rate} (${ok}/${total})`,
+    allFirstTry: 'Passed on first try',
+    unresolvedFail: 'Unrecovered trailing failure',
+    failStreak: (n, count) => `${n} consecutive ${count === 1 ? 'failure' : 'failures'}`,
+    selfHealed: (n, count) => `Recovered from ${n} ${count === 1 ? 'failure' : 'failures'}`,
+    jumpFailure: 'Locate failure',
+    slowSummary: (n, maxText) => `${n} slow · max ${maxText}`,
+    effectivePayloadRate: rate => `Effective payload ${rate}`,
+    cleanPayload: 'Zero failed or redundant bytes',
+    noisePayload: bytesText => `Noise & errors ${bytesText}`,
+    largestSingleOutput: bytesText => `Largest item ${bytesText}`,
+    lineCount: (n, count) => `${n} ${count === 1 ? 'line' : 'lines'}`,
+    thinkingShare: rate => `Thinking ${rate} of output`,
+    anatomyTitle: 'Active context anatomy',
+    anatomyBasis: 'Active context payload · UTF-8',
+    activeSinceTurn: n => `Since reset at turn ${n}`,
+    viewTreemap: 'Treemap',
+    viewTree: 'Categories',
+    catToolOutputs: 'Tool outputs',
+    catToolSchemas: 'Tool definitions',
+    catReasoning: 'Reasoning',
+    catAssistant: 'Agent replies',
+    catUserAndRefs: 'User prompts & refs',
+    catInstructions: 'Instructions & skills',
+    entryAgentBrief: 'Agent instructions',
+    entryInstructions: 'System instructions',
+    entrySkills: 'Active skills',
+    entrySchemas: (n, count) => `${n} tool ${count === 1 ? 'definition' : 'definitions'}`,
+    otherEntries: (n, count) => `${n} other ${count === 1 ? 'item' : 'items'}`,
+    itemCount: (n, count) => `${n} ${count === 1 ? 'item' : 'items'}`,
+    statusFailed: 'Failed',
+    statusRedundant: 'Redundant read',
+    locateInChat: 'Locate in chat',
+    openFilePreview: 'Open file',
+    phaseRibbonLabel: 'Execution timeline',
+    phaseStart: '0s',
+    totalShort: 'Total',
+    failedToolTime: 'Failed call',
+    milestoneSpike: n => `Peak +Δ #${n}`,
+    milestoneCompacted: n => `Compacted #${n}`,
+    milestoneSlow: n => `Slowest #${n}`,
+    milestoneFailed: n => `Failed #${n}`,
+    milestoneReset: n => `Reset #${n}`,
+    stepActionsLabel: 'Actions in this step',
+    turnShort: n => `T${n}`,
   },
 }

@@ -1,6 +1,6 @@
 import type { ContextPanelStep, SessionContext } from '@latch-code/plugin-sdk'
 import type { CategoryId, Copy } from './copy.ts'
-import type { InsightsVitals, InsightsWindowStep } from './types.ts'
+import type { InsightsAnatomyCategoryId, InsightsVitals, InsightsWindowStep } from './types.ts'
 
 type Window = NonNullable<SessionContext['window']>
 type Category = NonNullable<Window['breakdown']>['categories'][number]
@@ -217,4 +217,75 @@ export function stepColumns(
       values: [Math.max(0, delta), Math.max(0, -delta)],
     }
   })
+}
+
+export const ANATOMY_SERIES_MAP: Record<InsightsAnatomyCategoryId, number> = {
+  toolOutputs: 0,
+  toolSchemas: 1,
+  reasoning: 1,
+  assistant: 3,
+  userAndRefs: 2,
+  instructionsAndSkills: -1,
+}
+
+export function anatomyColor(catId: InsightsAnatomyCategoryId): string {
+  const idx = ANATOMY_SERIES_MAP[catId]
+  return idx >= 0 ? (chartColors[idx] ?? 'var(--faint)') : 'var(--faint)'
+}
+
+export interface TreemapNodeInput {
+  readonly id: string
+  readonly bytes: number
+}
+
+export interface TreemapRectOutput<T extends TreemapNodeInput> {
+  readonly block: T
+  readonly x: number
+  readonly y: number
+  readonly w: number
+  readonly h: number
+}
+
+/** Balanced aspect-aware recursive binary treemap in percentage space [0..100] x [0..100]. */
+export function layoutTreemapRects<T extends TreemapNodeInput>(
+  blocks: readonly T[],
+  x = 0,
+  y = 0,
+  w = 100,
+  h = 100,
+): TreemapRectOutput<T>[] {
+  if (blocks.length === 0 || w <= 0 || h <= 0) return []
+  if (blocks.length === 1) return [{ block: blocks[0]!, x, y, w, h }]
+  const total = blocks.reduce((acc, b) => acc + b.bytes, 0)
+  if (total <= 0) return []
+  const half = total / 2
+  let acc = 0
+  let splitIdx = 1
+  let bestDiff = Infinity
+  for (let i = 0; i < blocks.length - 1; i++) {
+    acc += blocks[i]!.bytes
+    const diff = Math.abs(acc - half)
+    if (diff <= bestDiff) {
+      bestDiff = diff
+      splitIdx = i + 1
+    } else {
+      break
+    }
+  }
+  const left = blocks.slice(0, splitIdx)
+  const right = blocks.slice(splitIdx)
+  const leftSum = left.reduce((s, b) => s + b.bytes, 0)
+  const ratio = Math.min(0.92, Math.max(0.08, leftSum / total))
+  if (w >= h * 1.08) {
+    const leftW = w * ratio
+    return [
+      ...layoutTreemapRects(left, x, y, leftW, h),
+      ...layoutTreemapRects(right, x + leftW, y, w - leftW, h),
+    ]
+  }
+  const topH = h * ratio
+  return [
+    ...layoutTreemapRects(left, x, y, w, topH),
+    ...layoutTreemapRects(right, x, y + topH, w, h - topH),
+  ]
 }

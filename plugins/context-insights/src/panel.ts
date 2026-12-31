@@ -6,19 +6,24 @@ import type {
   SessionContext,
 } from '@latch-code/plugin-sdk'
 import {
+  anatomySection,
   commandsSection,
+  diagnosticsSection,
   filesSection,
   stepTimelineSection,
   subagentsSection,
   toolActivitySection,
   vitalsSection,
+  type AnatomyViewState,
   type CommandsFilterState,
   type Env,
+  type FileOpFilterOption,
   type FilesFilterState,
   type StepTimelineState,
 } from './activity.ts'
 import { copy, type MessagePart } from './copy.ts'
 import {
+  anatomyColor,
   categoryParts,
   formatters,
   partColor,
@@ -32,7 +37,7 @@ import {
   type Part,
 } from './format.ts'
 import { styles } from './styles.ts'
-import type { InsightsContext, InsightsPanelProps, InsightsStep } from './types.ts'
+import type { InsightsAnatomy, InsightsAnatomyCategoryId, InsightsContext, InsightsPanelProps, InsightsStep } from './types.ts'
 
 type Window = NonNullable<SessionContext['window']>
 type Breakdown = NonNullable<Window['breakdown']>
@@ -102,7 +107,7 @@ function latestRequest(env: Env, request: NonNullable<SessionContext['request']>
   )
 }
 
-function windowUsage(env: Env, report: Window, breakdown: Breakdown | undefined): PanelNode {
+function windowUsage(env: Env, report: Window, breakdown: Breakdown | undefined, anatomy?: InsightsAnatomy): PanelNode {
   const { h, t, fmt } = env
   const { used, size } = report
   if (used === undefined || !(size !== undefined && size > 0)) {
@@ -112,11 +117,43 @@ function windowUsage(env: Env, report: Window, breakdown: Breakdown | undefined)
     ])
   }
   const share = used / size
+  const clampedShare = Math.min(share, 1)
   const percent = fmt.percent(share)
   const value = windowReading(fmt, used, size)
   const remaining = size - used
   const unusedParts = breakdown?.categories.filter(part => part.kind === 'free' || part.kind === 'buffer')
+  const bufferTokens = breakdown?.categories
+    .filter(part => part.kind === 'buffer' && part.tokens > 0)
+    .reduce((acc, part) => acc + part.tokens, 0)
+  const reserveShare =
+    bufferTokens && bufferTokens > 0 && used + bufferTokens <= size ? Math.min(1 - clampedShare, bufferTokens / size) : 0
   const includesBuffer = unusedParts?.some(part => part.kind === 'buffer' && part.tokens > 0) && sumParts(unusedParts) === remaining
+  const breakdownUsedParts = breakdown
+    ? categoryParts(
+        breakdown.categories.filter(part => part.kind === 'used' && part.tokens > 0),
+        t,
+      )
+    : []
+  const breakdownUsedSum = sumParts(breakdownUsedParts)
+  const subSegments =
+    breakdownUsedParts.length > 0 && used > 0 && breakdownUsedSum <= used
+      ? [
+          ...breakdownUsedParts.map(part => ({
+            key: part.label,
+            widthPct: (part.tokens / used) * clampedShare * 100,
+            color: partColor(part),
+          })),
+          ...(breakdownUsedSum < used
+            ? [{ key: '__unclassified__', widthPct: ((used - breakdownUsedSum) / used) * clampedShare * 100, color: 'var(--faint)' }]
+            : []),
+        ]
+      : anatomy && anatomy.totalBytes > 0 && anatomy.categories.length > 1
+        ? anatomy.categories.map(cat => ({
+            key: cat.id,
+            widthPct: (cat.bytes / anatomy.totalBytes) * clampedShare * 100,
+            color: anatomyColor(cat.id),
+          }))
+        : undefined
   return h(
     'div',
     { className: 'context-window-figure' },
@@ -132,7 +169,21 @@ function windowUsage(env: Env, report: Window, breakdown: Breakdown | undefined)
         'aria-valuenow': Math.min(used, size),
         'aria-valuetext': `${value} · ${percent}`,
       },
-      h('span', { style: { width: `${Math.min(share, 1) * 100}%` } }),
+      subSegments
+        ? subSegments.map(seg =>
+            h('i', {
+              key: seg.key,
+              className: 'context-window-meter-seg',
+              style: { width: `${seg.widthPct}%`, background: seg.color },
+            }),
+          )
+        : h('span', { style: { width: `${clampedShare * 100}%` } }),
+      reserveShare > 0
+        && h('i', {
+          className: 'context-window-meter-reserve',
+          title: t.buffer,
+          style: { width: `${reserveShare * 100}%` },
+        }),
     ),
     countRows(
       env,
@@ -371,9 +422,12 @@ function windowHistory(
   env: Env,
   context: InsightsContext,
   revealTurn: ((ref: string) => void) | undefined,
+  revealTool: ((ref: string) => void) | undefined,
+  revealFile: ((ref: string) => void) | undefined,
   pinned: string | undefined,
   setPinned: PanelSetState<string | undefined>,
   stepState: StepTimelineState,
+  anatomyState: AnatomyViewState,
 ): PanelNode {
   const { window: latest, windows, windowSteps, events = [] } = context
   const { h, ui, t, fmt, fragment, counted } = env
@@ -425,7 +479,14 @@ function windowHistory(
             !showHistory && completedCompactions.has(focusedTurn.ref) && h('span', { className: 'window-compaction-badge' }, t.compacted),
           ),
       ),
-      report ? h(fragment, null, windowUsage(env, report, breakdown), reportTime(env, windowSource, report.at)) : h('p', null, t.noWindow),
+      report
+        ? h(
+            fragment,
+            null,
+            windowUsage(env, report, breakdown, !pinnedSample ? context.anatomy : undefined),
+            reportTime(env, windowSource, report.at),
+          )
+        : h('p', null, t.noWindow),
       ((focusedTurn && revealTurn) || pinnedSample)
         && h(
           'div',
@@ -436,8 +497,10 @@ function windowHistory(
           pinnedSample && h(ui.Button, { variant: 'ghost', onClick: () => setPinned(undefined) }, t.latestWindow),
         ),
     ),
-    vitalsSection(env, context.vitals),
-    stepTimelineSection(env, windowSteps, revealTurn, stepState),
+    diagnosticsSection(env, context.diagnostics, revealTurn, revealTool, revealFile),
+    vitalsSection(env, context.vitals, context.timelineRibbon, revealTool),
+    anatomySection(env, context.anatomy, revealTurn, revealTool, revealFile, anatomyState),
+    stepTimelineSection(env, windowSteps, revealTurn, stepState, revealTool),
     showHistory
       && h(
         'section',
@@ -717,8 +780,11 @@ export default function ContextInsights({
   const [pinnedStepSeq, setPinnedStepSeq] = react.useState<number>()
   const [cmdStatusFilter, setCmdStatusFilter] = react.useState<'all' | 'failed' | 'slow'>('all')
   const [cmdProgramFilter, setCmdProgramFilter] = react.useState<string>()
-  const [fileOpFilter, setFileOpFilter] = react.useState<'all' | 'write' | 'read' | 'search'>('all')
+  const [fileOpFilter, setFileOpFilter] = react.useState<FileOpFilterOption>('all')
   const [fileQuery, setFileQuery] = react.useState('')
+  const [anatomyView, setAnatomyView] = react.useState<'treemap' | 'tree'>('treemap')
+  const [anatomySelectedId, setAnatomySelectedId] = react.useState<string>()
+  const [anatomyOpenCat, setAnatomyOpenCat] = react.useState<InsightsAnatomyCategoryId | null>()
   const stepState: StepTimelineState = { mode: stepMode, setMode: setStepMode, pinnedSeq: pinnedStepSeq, setPinnedSeq: setPinnedStepSeq }
   const cmdState: CommandsFilterState = {
     statusFilter: cmdStatusFilter,
@@ -727,6 +793,14 @@ export default function ContextInsights({
     setProgramFilter: setCmdProgramFilter,
   }
   const fileState: FilesFilterState = { opFilter: fileOpFilter, setOpFilter: setFileOpFilter, query: fileQuery, setQuery: setFileQuery }
+  const anatomyState: AnatomyViewState = {
+    viewMode: anatomyView,
+    setViewMode: setAnatomyView,
+    selectedId: anatomySelectedId,
+    setSelectedId: setAnatomySelectedId,
+    openCatId: anatomyOpenCat,
+    setOpenCatId: setAnatomyOpenCat,
+  }
   const t = copy[locale] ?? copy['zh-CN']
   const fmt = formatters(locale)
   const env: Env = { h, react, ui, t, fmt, fragment, counted: (key, n) => t[key](fmt.number(n), n) }
@@ -753,11 +827,29 @@ export default function ContextInsights({
             fragment,
             null,
             context.loadingOlder && h('p', { className: 'context-loading-note context-span-full' }, t.loadingOlder),
-            showWindows && windowHistory(env, context, revealTurn, pinnedWindow, setPinnedWindow, stepState),
+            showWindows
+              && windowHistory(
+                env,
+                context,
+                revealTurn,
+                revealTool,
+                revealFile,
+                pinnedWindow,
+                setPinnedWindow,
+                stepState,
+                anatomyState,
+              ),
             context.steps.length > 0
               ? requestHistory(env, context.steps, revealTurn, revealTool, pinned, setPinned)
               : context.request && latestRequest(env, context.request),
-            !showWindows && vitalsSection(env, context.vitals),
+            !showWindows
+              && h(
+                fragment,
+                null,
+                diagnosticsSection(env, context.diagnostics, revealTurn, revealTool, revealFile),
+                vitalsSection(env, context.vitals, context.timelineRibbon, revealTool),
+                anatomySection(env, context.anatomy, revealTurn, revealTool, revealFile, anatomyState),
+              ),
             fresh && h('section', null, h('h3', null, t.record), reportTime(env, t.fresh, fresh)),
             toolActivitySection(env, context.tools, context.toolDetails, revealTool),
             commandsSection(env, context.commands, revealTool, cmdState),
