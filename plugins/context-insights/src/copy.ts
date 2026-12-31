@@ -1,4 +1,5 @@
 import type { ContextPanelEvent, ContextPanelToolContribution, SessionContext } from '@latch-code/plugin-sdk'
+import type { InsightsSubagent } from './types.ts'
 
 type Breakdown = NonNullable<NonNullable<SessionContext['window']>['breakdown']>
 /** A window category's stable SDK ID. */
@@ -11,6 +12,7 @@ export type Counted = (n: string, count: number) => string
 /** The panel's words in one locale. */
 export interface Copy {
   unavailable: string
+  loadingOlder: string
   trend: string
   composition: string
   textInput: string
@@ -39,6 +41,10 @@ export interface Copy {
   retained: Counted
   input: string
   output: string
+  cacheRead: string
+  cacheWrite: string
+  reasoning: string
+  uncachedInput: string
   duration: string
   missing: string
   change: string
@@ -107,6 +113,8 @@ export interface Copy {
   overCapacity: string
   includesBuffer: string
   fromHarness: string
+  fromGateway: string
+  fromModelService: string
   configuredWindow: string
   windowHistory: string
   usedTokens: string
@@ -126,12 +134,66 @@ export interface Copy {
   callCount: Counted
   failures: Counted
   longest(time: string): string
+  totalTime(time: string): string
+  jumpFailed: string
+  jumpSlowest: string
   more: Counted
+  vitalsTitle: string
+  turnsLabel: string
+  stepsLabel: string
+  toolCallsLabel: string
+  subagentsLabel: string
+  compactionsLabel: string
+  resetsLabel: string
+  tokenComposition: string
+  totalTokens: string
+  cacheHit(rate: string): string
+  reportedCost: string
+  costNote: string
+  timingTitle: string
+  activeTime: string
+  streamRate(rate: string): string
+  modelTime: string
+  reasoningTime: string
+  toolExecTime: string
+  approvalWaitTime: string
+  stepTimeline: string
+  stepCount: Counted
+  modeTotal: string
+  modeDelta: string
+  stepLabel: Counted
+  turnStep(turn: string, step: string): string
+  stepIncrease: string
+  stepDecrease: string
+  latestStep: string
+  locateTurn: Counted
+  returnLatestStep: string
+  commandsTitle: string
+  commandRuns: Counted
+  slowCommands: Counted
+  filterAll: string
+  filterFailed: string
+  filterSlow: string
+  exitCode(code: string): string
+  moreCommands: Counted
+  filesTitle: string
+  fileCount: Counted
+  fileTypesCount: Counted
+  filterModified: string
+  filterRead: string
+  filterSearch: string
+  filterFilesPlaceholder: string
+  opReads: Counted
+  opWrites: Counted
+  opSearches: Counted
+  moreFiles: Counted
+  subagentStatus: Record<InsightsSubagent['status'], string>
 }
 
 export const copy: Record<'zh-CN' | 'en', Copy> = {
   'zh-CN': {
     unavailable: '当前版本无法提供上下文统计，请更新 Latch。',
+    loadingOlder: '正在加载更早的会话记录…',
     trend: '上下文演变',
     composition: '请求组成',
     textInput: '输入文本 · UTF-8',
@@ -160,6 +222,10 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
     retained: n => `最近 ${n} 次请求`,
     input: '输入 token',
     output: '输出 token',
+    cacheRead: '缓存读取',
+    cacheWrite: '缓存写入',
+    reasoning: '思考推理',
+    uncachedInput: '未缓存输入',
     duration: '请求耗时',
     missing: '未报告',
     change: '较上次',
@@ -260,6 +326,8 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
     overCapacity: '超出容量',
     includesBuffer: '含压缩预留',
     fromHarness: 'Harness 报告',
+    fromGateway: '网关计量',
+    fromModelService: '模型服务报告',
     configuredWindow: '容量来自模型设置',
     windowHistory: '逐轮窗口占用',
     usedTokens: '已用 tokens',
@@ -279,10 +347,71 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
     callCount: n => `${n} 次`,
     failures: n => `${n} 次失败`,
     longest: time => `单次最长实测 ${time}`,
+    totalTime: time => `累计 ${time}`,
+    jumpFailed: '定位失败',
+    jumpSlowest: '定位最慢',
     more: n => `其余 ${n} 种工具`,
+    vitalsTitle: '会话概览',
+    turnsLabel: '对话轮次',
+    stepsLabel: '请求步数',
+    toolCallsLabel: '工具调用',
+    subagentsLabel: '子 Agent',
+    compactionsLabel: '压缩次数',
+    resetsLabel: '重置次数',
+    tokenComposition: 'Token 与缓存效率',
+    totalTokens: '累计 tokens',
+    cacheHit: rate => `缓存命中 ${rate}`,
+    reportedCost: '报告费用',
+    costNote: '由上游返回，非账单金额',
+    timingTitle: '耗时与吞吐',
+    activeTime: '活跃耗时',
+    streamRate: rate => `${rate} tok/s`,
+    modelTime: '模型生成',
+    reasoningTime: '思考推理',
+    toolExecTime: '工具执行',
+    approvalWaitTime: '等待批准',
+    stepTimeline: '逐步窗口占用',
+    stepCount: n => `${n} 步记录`,
+    modeTotal: '总量',
+    modeDelta: '增量',
+    stepLabel: n => `第 ${n} 步`,
+    turnStep: (turn, step) => `第 ${turn} 轮 · 步 ${step}`,
+    stepIncrease: '单步增长',
+    stepDecrease: '单步回落',
+    latestStep: '最新步',
+    locateTurn: n => `定位第 ${n} 轮对话`,
+    returnLatestStep: '回到最新步',
+    commandsTitle: '命令执行',
+    commandRuns: n => `${n} 条命令`,
+    slowCommands: n => `${n} 次慢命令`,
+    filterAll: '全部',
+    filterFailed: '失败',
+    filterSlow: '慢命令',
+    exitCode: code => `退出码 ${code}`,
+    moreCommands: n => `其余 ${n} 条命令记录`,
+    filesTitle: '文件活动',
+    fileCount: n => `${n} 个文件`,
+    fileTypesCount: n => `${n} 类文件`,
+    filterModified: '修改',
+    filterRead: '读取',
+    filterSearch: '搜索',
+    filterFilesPlaceholder: '筛选文件路径…',
+    opReads: n => `读 ${n}`,
+    opWrites: n => `改 ${n}`,
+    opSearches: n => `搜 ${n}`,
+    moreFiles: n => `其余 ${n} 项文件记录`,
+    subagentStatus: {
+      running: '运行中',
+      waiting: '等待中',
+      done: '已完成',
+      failed: '失败',
+      cancelled: '已取消',
+      unknown: '未知',
+    },
   },
   en: {
     unavailable: 'Context statistics require a newer version of Latch. Update Latch to view them.',
+    loadingOlder: 'Loading earlier session history…',
     trend: 'Context history',
     composition: 'Request composition',
     textInput: 'Input text · UTF-8',
@@ -311,6 +440,10 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
     retained: (n, count) => (count === 1 ? 'Last request' : `Last ${n} requests`),
     input: 'Input tokens',
     output: 'Output tokens',
+    cacheRead: 'Cache read',
+    cacheWrite: 'Cache write',
+    reasoning: 'Reasoning',
+    uncachedInput: 'Uncached input',
     duration: 'Request time',
     missing: 'Not reported',
     change: 'vs previous',
@@ -411,6 +544,8 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
     overCapacity: 'Over capacity',
     includesBuffer: 'Includes compaction reserve',
     fromHarness: 'Reported by Harness',
+    fromGateway: 'Counted by gateway',
+    fromModelService: 'Reported by model service',
     configuredWindow: 'Capacity from model settings',
     windowHistory: 'Window usage by turn',
     usedTokens: 'Tokens in use',
@@ -430,6 +565,66 @@ export const copy: Record<'zh-CN' | 'en', Copy> = {
     callCount: (n, count) => `${n} ${count === 1 ? 'call' : 'calls'}`,
     failures: (n, count) => `${n} ${count === 1 ? 'failure' : 'failures'}`,
     longest: time => `Longest measured call ${time}`,
+    totalTime: time => `Total ${time}`,
+    jumpFailed: 'View failure',
+    jumpSlowest: 'View slowest',
     more: (n, count) => `${n} more ${count === 1 ? 'tool' : 'tools'}`,
+    vitalsTitle: 'Session overview',
+    turnsLabel: 'Turns',
+    stepsLabel: 'Steps',
+    toolCallsLabel: 'Tool calls',
+    subagentsLabel: 'Subagents',
+    compactionsLabel: 'Compactions',
+    resetsLabel: 'Resets',
+    tokenComposition: 'Tokens and cache efficiency',
+    totalTokens: 'Total tokens',
+    cacheHit: rate => `Cache hit ${rate}`,
+    reportedCost: 'Reported cost',
+    costNote: 'Reported by upstream, not a bill',
+    timingTitle: 'Time and throughput',
+    activeTime: 'Active time',
+    streamRate: rate => `${rate} tok/s`,
+    modelTime: 'Model output',
+    reasoningTime: 'Reasoning',
+    toolExecTime: 'Tool execution',
+    approvalWaitTime: 'Approval wait',
+    stepTimeline: 'Window usage by step',
+    stepCount: (n, count) => `${n} ${count === 1 ? 'step' : 'steps'}`,
+    modeTotal: 'Total',
+    modeDelta: 'Delta',
+    stepLabel: n => `Step ${n}`,
+    turnStep: (turn, step) => `Turn ${turn} · Step ${step}`,
+    stepIncrease: 'Step increase',
+    stepDecrease: 'Step drop',
+    latestStep: 'Latest step',
+    locateTurn: n => `Locate turn ${n} in chat`,
+    returnLatestStep: 'Return to latest step',
+    commandsTitle: 'Command runs',
+    commandRuns: (n, count) => `${n} ${count === 1 ? 'run' : 'runs'}`,
+    slowCommands: (n, count) => `${n} slow ${count === 1 ? 'run' : 'runs'}`,
+    filterAll: 'All',
+    filterFailed: 'Failed',
+    filterSlow: 'Slow',
+    exitCode: code => `Exit ${code}`,
+    moreCommands: (n, count) => `${n} more command ${count === 1 ? 'run' : 'runs'}`,
+    filesTitle: 'File activity',
+    fileCount: (n, count) => `${n} ${count === 1 ? 'file' : 'files'}`,
+    fileTypesCount: (n, count) => `${n} file ${count === 1 ? 'type' : 'types'}`,
+    filterModified: 'Modified',
+    filterRead: 'Read',
+    filterSearch: 'Search',
+    filterFilesPlaceholder: 'Filter file path…',
+    opReads: n => `R ${n}`,
+    opWrites: n => `W ${n}`,
+    opSearches: n => `S ${n}`,
+    moreFiles: (n, count) => `${n} more file ${count === 1 ? 'entry' : 'entries'}`,
+    subagentStatus: {
+      running: 'Running',
+      waiting: 'Waiting',
+      done: 'Done',
+      failed: 'Failed',
+      cancelled: 'Cancelled',
+      unknown: 'Unknown',
+    },
   },
 }

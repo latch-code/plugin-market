@@ -1,19 +1,22 @@
 import type {
-  ContextPanelControls,
   ContextPanelEvent,
-  ContextPanelProps,
-  ContextPanelStep,
   ContextPanelToolContribution,
-  ContextPanelToolCount,
   PanelNode,
-  PanelReact,
   PanelSetState,
   SessionContext,
 } from '@latch-code/plugin-sdk'
-import { copy, type Copy, type Counted, type MessagePart } from './copy.ts'
+import {
+  commandsSection,
+  filesSection,
+  stepTimelineSection,
+  subagentsSection,
+  toolActivitySection,
+  vitalsSection,
+  type Env,
+} from './activity.ts'
+import { copy, type MessagePart } from './copy.ts'
 import {
   categoryParts,
-  chartColors,
   formatters,
   partColor,
   requestColumn,
@@ -23,12 +26,11 @@ import {
   sum,
   sumParts,
   windowReading,
-  type Formatters,
   type Part,
 } from './format.ts'
 import { styles } from './styles.ts'
+import type { InsightsContext, InsightsPanelProps, InsightsStep } from './types.ts'
 
-type CountedKey = { [Key in keyof Copy]: Copy[Key] extends Counted ? Key : never }[keyof Copy]
 type Window = NonNullable<SessionContext['window']>
 type Breakdown = NonNullable<Window['breakdown']>
 type WindowRow = SessionContext['windows'][number]
@@ -41,17 +43,6 @@ interface KeyEvent {
   readonly target: EventTarget | null
   preventDefault(): void
 }
-
-/** What every section renders with: React, the controls, the copy and formatters of the locale. */
-interface Env {
-  h: PanelReact['createElement']
-  ui: ContextPanelControls
-  t: Copy
-  fmt: Formatters
-  fragment: PanelReact['Fragment']
-  counted(key: CountedKey, n: number): string
-}
-
 
 function reportTime({ h, fmt }: Env, label: string | undefined, at: string): PanelNode {
   return h('p', { className: 'context-report-time' }, label, ' · ', h('time', { dateTime: at }, fmt.time(at)))
@@ -293,6 +284,7 @@ function windowBreakdown(env: Env, { used, size }: Window, breakdown: Breakdown)
       ),
   )
 }
+
 function windowChoices(
   { h, t, fmt, counted }: Env,
   rows: readonly WindowRow[],
@@ -374,11 +366,12 @@ function compactionHistory(env: Env, events: readonly Compaction[], revealTurn: 
 
 function windowHistory(
   env: Env,
-  { window: latest, windows, events = [] }: SessionContext,
+  context: InsightsContext,
   revealTurn: ((ref: string) => void) | undefined,
   pinned: string | undefined,
   setPinned: PanelSetState<string | undefined>,
 ): PanelNode {
+  const { window: latest, windows, windowSteps, events = [] } = context
   const { h, ui, t, fmt, fragment, counted } = env
   const reports = windows.filter(row => row.window)
   const latestSample = reports.at(-1)
@@ -414,7 +407,7 @@ function windowHistory(
     null,
     h(
       'section',
-      { className: 'context-window-overview' },
+      { className: 'context-window-overview context-span-full' },
       h(
         'header',
         { className: 'context-section-heading' },
@@ -439,6 +432,8 @@ function windowHistory(
           pinnedSample && h(ui.Button, { variant: 'ghost', onClick: () => setPinned(undefined) }, t.latestWindow),
         ),
     ),
+    vitalsSection(env, context.vitals),
+    stepTimelineSection(env, windowSteps, revealTurn),
     showHistory
       && h(
         'section',
@@ -477,7 +472,7 @@ function windowHistory(
   )
 }
 
-function requestSummary({ h, t, fmt, fragment }: Env, step: ContextPanelStep, previous: ContextPanelStep | undefined, values: number[]): PanelNode {
+function requestSummary({ h, t, fmt, fragment }: Env, step: InsightsStep, previous: InsightsStep | undefined, values: number[]): PanelNode {
   const largest = Math.max(...values)
   const complete =
     !step.freshContext && previous && previous.sequence + 1 === step.sequence && !step.unmeasuredTools && !previous.unmeasuredTools
@@ -509,7 +504,7 @@ function requestSummary({ h, t, fmt, fragment }: Env, step: ContextPanelStep, pr
 
 function requestToolResults(
   { h, t, fmt }: Env,
-  contributions: ContextPanelStep['toolContributions'],
+  contributions: InsightsStep['toolContributions'],
   revealTool: ((ref: string) => void) | undefined,
 ): PanelNode {
   if (!contributions) return null
@@ -550,7 +545,7 @@ function requestToolResults(
   )
 }
 
-function requestDetails({ h, t, fmt }: Env, step: ContextPanelStep): PanelNode {
+function requestDetails({ h, t, fmt }: Env, step: InsightsStep): PanelNode {
   const row = (label: string, count: string, bytes: string) => h('tr', { key: label }, h('th', { scope: 'row' }, label), h('td', null, count), h('td', null, bytes))
   return h(
     'details',
@@ -581,7 +576,7 @@ function requestDetails({ h, t, fmt }: Env, step: ContextPanelStep): PanelNode {
 
 function requestHistory(
   env: Env,
-  steps: readonly ContextPanelStep[],
+  steps: readonly InsightsStep[],
   revealTurn: ((ref: string) => void) | undefined,
   revealTool: ((ref: string) => void) | undefined,
   pinned: number | undefined,
@@ -591,11 +586,11 @@ function requestHistory(
   const last = steps.length - 1
   const selectedIndex = pinned === undefined ? last : steps.findIndex(step => step.sequence === pinned)
   const index = selectedIndex === -1 ? last : selectedIndex
-  const step = steps[index]
+  const step = steps[index]!
   const columns = steps.map(item => requestColumn(item, counted('sequence', item.sequence)))
-  const column = columns[index]
+  const column = columns[index]!
   const series = seriesKeys.map(key => t[key])
-  const select = (target: number) => setPinned(target === last ? undefined : steps[target].sequence)
+  const select = (target: number) => setPinned(target === last ? undefined : steps[target]!.sequence)
   const navButton = (label: string, glyph: string, disabled: boolean, onClick: () => void) =>
     h(
       ui.Button,
@@ -615,24 +610,32 @@ function requestHistory(
     if (focused === -1) return
     event.preventDefault()
     const targets: Record<string, number> = { Home: 0, End: last, ArrowLeft: Math.max(0, focused - 1), ArrowRight: Math.min(last, focused + 1) }
-    const target = targets[event.key]
+    const target = targets[event.key]!
     select(target)
     buttons[target]?.focus()
   }
-  // A completed request has no status words: the lookup gives nothing and the filter drops it.
   const statusWord = (t as unknown as Partial<Record<string, string>>)[step.status]
   const status = [statusWord, step.toolCalls ? counted('callsRequested', step.toolCalls) : undefined].filter(Boolean).join(' · ')
+  const metrics: Row[] = [
+    [t.input, step.inputTokens === undefined ? t.missing : fmt.number(step.inputTokens)],
+    [t.output, step.outputTokens === undefined ? t.missing : fmt.number(step.outputTokens)],
+    ...(step.cacheReadTokens !== undefined ? ([[t.cacheRead, fmt.number(step.cacheReadTokens)]] as Row[]) : []),
+    ...(step.reasoningTokens !== undefined && step.reasoningTokens > 0
+      ? ([[t.reasoning, fmt.number(step.reasoningTokens)]] as Row[])
+      : []),
+    [t.duration, step.durationMs === undefined ? (step.status === 'running' ? t.running : t.missing) : fmt.duration(step.durationMs)],
+  ]
   return h(
     fragment,
     null,
     h(
       'section',
-      { className: 'context-history' },
+      { className: 'context-history context-span-full' },
       h(
         'header',
         { className: 'context-heading' },
         h('h3', null, t.trend),
-        h('span', null, counted(steps[0].sequence > 1 ? 'retained' : 'requests', steps.length)),
+        h('span', null, counted(steps[0]!.sequence > 1 ? 'retained' : 'requests', steps.length)),
       ),
       h(
         'div',
@@ -674,19 +677,11 @@ function requestHistory(
       requestSummary(env, step, steps[index - 1], column.values),
       h(ui.ShareBar, {
         label: t.composition,
-        parts: seriesKeys.map((key, part) => ({ key, label: t[key], name: t[key], value: column.values[part] })),
+        parts: seriesKeys.map((key, part) => ({ key, label: t[key], name: t[key], value: column.values[part]! })),
         format: fmt.bytes,
       }),
       step.unmeasuredTools! > 0 && h('p', { className: 'context-request-note' }, counted('partial', step.unmeasuredTools!)),
-      countRows(
-        env,
-        [
-          [t.input, step.inputTokens === undefined ? t.missing : fmt.number(step.inputTokens)],
-          [t.output, step.outputTokens === undefined ? t.missing : fmt.number(step.outputTokens)],
-          [t.duration, step.durationMs === undefined ? (step.status === 'running' ? t.running : t.missing) : fmt.duration(step.durationMs)],
-        ],
-        'context-metrics',
-      ),
+      countRows(env, metrics, 'context-metrics'),
       status && h('p', { className: 'context-request-note' }, status),
       h(
         'div',
@@ -701,112 +696,57 @@ function requestHistory(
   )
 }
 
-function toolActivity(env: Env, { total, failures, groups }: SessionContext['tools']): PanelNode {
-  const { h, t, fmt, counted } = env
-  const visible = groups.length > 4 ? groups.slice(0, 3) : groups
-  const rest = groups.slice(visible.length)
-  const restCalls = sum(rest.map(tool => tool.calls))
-  const restFailures = sum(rest.map(tool => tool.failed))
-  const segments = visible.map((tool, i) => ({ calls: tool.calls, color: chartColors[i] }))
-  if (rest.length) segments.push({ calls: restCalls, color: 'var(--faint)' })
-  const toolRows = (rows: readonly ContextPanelToolCount[], grouped = false) =>
-    h(
-      'ul',
-      { className: 'context-tool-rows' },
-      rows.map((tool, i) => {
-        const duration = tool.longestMs >= 1000 ? t.longest(fmt.duration(tool.longestMs)) : ''
-        const name = tool.name || t.unknownTool
-        return h(
-          'li',
-          { key: tool.name },
-          h('i', { className: 'ui-chart-swatch', 'aria-hidden': true, style: { background: grouped ? 'var(--faint)' : chartColors[i] } }),
-          h('bdi', { title: name }, name),
-          h('strong', null, counted('callCount', tool.calls)),
-          h('span', { className: 'context-tool-share' }, fmt.partPercent(tool.calls / total)),
-          (tool.failed > 0 || duration)
-            && h(
-              'small',
-              null,
-              tool.failed > 0 && h('span', { className: 'context-tool-failed-count' }, counted('failures', tool.failed)),
-              tool.failed > 0 && duration && ' · ',
-              duration,
-            ),
-        )
-      }),
-    )
-  return h(
-    'section',
-    { className: 'context-tool-activity' },
-    h(
-      'header',
-      { className: 'context-heading' },
-      h('h3', null, t.toolActivity),
-      total > 0 && h('span', null, counted('calls', total), failures > 0 && ` · ${counted('failures', failures)}`),
-    ),
-    total > 0
-      ? h(
-          env.fragment,
-          null,
-          h(
-            'div',
-            { className: 'context-tool-composition', 'aria-hidden': true },
-            segments.map(({ calls, color }) => h('span', { key: color, style: { width: `${(100 * calls) / total}%`, background: color } })),
-          ),
-          toolRows(visible),
-        )
-      : h('p', null, t.noCalls),
-    rest.length > 0
-      && h(
-        'details',
-        null,
-        h(
-          'summary',
-          null,
-          counted('more', rest.length),
-          ' · ',
-          counted('callCount', restCalls),
-          ' · ',
-          fmt.partPercent(restCalls / total),
-          restFailures > 0 && h('span', { className: 'context-tool-failed-count' }, ' · ', counted('failures', restFailures)),
-        ),
-        toolRows(rest, true),
-      ),
-  )
-}
-
 /** The workbench supplies the current session's projected statistics, React and chart controls. */
-export default function ContextInsights({ react, ui, locale = 'zh-CN', context, revealTurn, revealTool }: ContextPanelProps): PanelNode {
+export default function ContextInsights({
+  react,
+  ui,
+  locale = 'zh-CN',
+  context,
+  revealTurn,
+  revealTool,
+  revealFile,
+}: InsightsPanelProps): PanelNode {
   const { createElement: h, Fragment: fragment } = react
   const [pinned, setPinned] = react.useState<number>()
   const [pinnedWindow, setPinnedWindow] = react.useState<string>()
   const t = copy[locale] ?? copy['zh-CN']
   const fmt = formatters(locale)
-  const env: Env = { h, ui, t, fmt, fragment, counted: (key, n) => t[key](fmt.number(n), n) }
+  const env: Env = { h, react, ui, t, fmt, fragment, counted: (key, n) => t[key](fmt.number(n), n) }
   // A legacy workbench supplied these optional measurements before it supplied the Harness kind.
-  const hasRequests = context?.steps.length > 0 || context?.request !== undefined
+  const hasRequests = (context?.steps.length ?? 0) > 0 || context?.request !== undefined
   const showWindows =
     context
     && (context.kind === 'harness'
       || !hasRequests
       || context.window
       || context.windows.length
+      || (context.windowSteps?.length ?? 0) > 0
       || context.events?.some(event => event.kind === 'compaction'))
   const fresh = context && context.steps.length === 0 && context.windows.length === 0 && context.freshAt
   return h(
     'div',
     { className: 'context-insights' },
     h('style', null, styles),
-    context
-      ? h(
-          fragment,
-          null,
-          context.steps.length > 0
-            ? requestHistory(env, context.steps, revealTurn, revealTool, pinned, setPinned)
-            : context.request && latestRequest(env, context.request),
-          showWindows && windowHistory(env, context, revealTurn, pinnedWindow, setPinnedWindow),
-          fresh && h('section', null, h('h3', null, t.record), reportTime(env, t.fresh, fresh)),
-          toolActivity(env, context.tools),
-        )
-      : h('p', null, t.unavailable),
+    h(
+      'div',
+      { className: 'context-insights-grid' },
+      context
+        ? h(
+            fragment,
+            null,
+            context.loadingOlder && h('p', { className: 'context-loading-note context-span-full' }, t.loadingOlder),
+            showWindows && windowHistory(env, context, revealTurn, pinnedWindow, setPinnedWindow),
+            context.steps.length > 0
+              ? requestHistory(env, context.steps, revealTurn, revealTool, pinned, setPinned)
+              : context.request && latestRequest(env, context.request),
+            !showWindows && vitalsSection(env, context.vitals),
+            fresh && h('section', null, h('h3', null, t.record), reportTime(env, t.fresh, fresh)),
+            toolActivitySection(env, context.tools, context.toolDetails, revealTool),
+            commandsSection(env, context.commands, revealTool),
+            filesSection(env, context.files, revealFile, revealTool),
+            subagentsSection(env, context.subagents, revealTool),
+          )
+        : h('p', null, t.unavailable),
+    ),
   )
 }

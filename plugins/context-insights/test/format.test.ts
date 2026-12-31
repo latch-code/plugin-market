@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { copy } from '../src/copy.ts'
-import { categoryParts, formatters, partColor, requestColumn, sum, sumParts, windowReading } from '../src/format.ts'
+import {
+  categoryParts,
+  formatters,
+  partColor,
+  requestColumn,
+  stepColumns,
+  sum,
+  sumParts,
+  timingShareParts,
+  tokenShareParts,
+  windowReading,
+} from '../src/format.ts'
 
 const en = formatters('en'),
   zh = formatters('zh-CN')
@@ -20,6 +31,8 @@ test('sizes and durations step up their units', () => {
   assert.deepEqual([1, 2].map(en.tokens), ['1 token', '2 tokens'])
   assert.deepEqual([-1, 0, 1200].map(en.signedTokens), ['-1 token', '0 tokens', '+1,200 tokens'])
   assert.equal(zh.signedBytes(-2048), '-2,048 B')
+  assert.equal(en.cost(0.42, 'USD'), '$0.42')
+  assert.equal(en.cost(0.0045, 'USD'), '$0.0045')
 })
 
 test('a nearly full window is not rounded to 100%, and tiny or nearly whole parts stay distinguishable', () => {
@@ -69,6 +82,60 @@ test('a request column groups the six byte counts into the four chart series', (
   const bytes = { instructions: 100, skills: 20, toolSchemas: 300, user: 40, assistant: 5, toolResults: 600 }
   assert.deepEqual(requestColumn({ sequence: 3, bytes }, 'Request 3'), { key: '3', label: '3', title: 'Request 3', values: [120, 300, 45, 600] })
   assert.equal(sum(requestColumn({ sequence: 1, bytes }).values), 1065)
+})
+
+test('token, timing and step timeline projections decompose totals without double counting', () => {
+  const tokenParts = tokenShareParts(
+    {
+      inputTokens: 100_000,
+      outputTokens: 12_000,
+      cacheReadTokens: 75_000,
+      cacheWriteTokens: 5_000,
+      reasoningTokens: 2_000,
+      totalTokens: 112_000,
+      source: 'harness',
+    },
+    copy.en,
+  )
+  assert.equal(
+    tokenParts.reduce((acc, item) => acc + item.value, 0),
+    112_000,
+  )
+  assert.deepEqual(
+    tokenParts.map(item => [item.key, item.value]),
+    [
+      ['cacheRead', 75_000],
+      ['cacheWrite', 5_000],
+      ['uncachedInput', 20_000],
+      ['output', 10_000],
+      ['reasoning', 2_000],
+    ],
+  )
+
+  const timeParts = timingShareParts({ activeMs: 10_000, timedTurns: 2, toolMs: 6_000, reasoningMs: 1_500, waitMs: 2_000 }, copy.en)
+  assert.deepEqual(
+    timeParts.map(item => [item.key, item.value]),
+    [
+      ['model', 2_500],
+      ['reasoning', 1_500],
+      ['tool', 6_000],
+      ['wait', 2_000],
+    ],
+  )
+
+  const steps = [
+    { sequence: 1, at: '2026-11-01T10:00:00Z', used: 20_000, usage: { inputTokens: 20_000, outputTokens: 100, cacheReadTokens: 15_000 } },
+    { sequence: 2, at: '2026-11-01T10:00:05Z', used: 25_000, delta: 5_000 },
+    { sequence: 3, at: '2026-11-01T10:00:10Z', used: 10_000, delta: -15_000 },
+  ]
+  assert.deepEqual(
+    stepColumns(steps, 'total', s => `Step ${s.sequence}`).map(col => col.values),
+    [[15_000, 5_000], [25_000], [10_000]],
+  )
+  assert.deepEqual(
+    stepColumns(steps, 'delta', s => `Step ${s.sequence}`).map(col => col.values),
+    [[0, 0], [5_000, 0], [0, 15_000]],
+  )
 })
 
 test('both locales have the same words, and counted phrases take the plural from the number', () => {

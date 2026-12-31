@@ -1,5 +1,6 @@
 import type { ContextPanelStep, SessionContext } from '@latch-code/plugin-sdk'
 import type { CategoryId, Copy } from './copy.ts'
+import type { InsightsVitals, InsightsWindowStep } from './types.ts'
 
 type Window = NonNullable<SessionContext['window']>
 type Category = NonNullable<Window['breakdown']>['categories'][number]
@@ -41,6 +42,7 @@ export function formatters(locale: string) {
   })
   return {
     number: (value: number) => number.format(value),
+    decimal: (value: number) => decimal.format(value),
     percent: (value: number) => {
       const distanceFromFull = Math.abs(value - 1) * 100
       return distanceFromFull > 0 && distanceFromFull < 0.1
@@ -80,6 +82,18 @@ export function formatters(locale: string) {
       if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
       return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds / 60) % 60}m`
     },
+    cost: (amount: number, currency: string) => {
+      try {
+        return new Intl.NumberFormat(locale, {
+          style: 'currency',
+          currency,
+          minimumFractionDigits: amount > 0 && amount < 0.01 ? 4 : 2,
+          maximumFractionDigits: amount > 0 && amount < 0.01 ? 4 : 2,
+        }).format(amount)
+      } catch {
+        return `${decimal.format(amount)} ${currency}`
+      }
+    },
   }
 }
 
@@ -89,6 +103,12 @@ export function windowReading(fmt: Formatters, used: number, size: number | unde
 
 export function sourceLabel(t: Copy, source: Window['source']): string {
   return source === 'claude-sdk' ? t.claude : t.fromHarness
+}
+
+export function tokenSourceLabel(t: Copy, source: NonNullable<InsightsVitals['tokens']>['source']): string {
+  if (source === 'gateway') return t.fromGateway
+  if (source === 'standard') return t.fromModelService
+  return t.fromHarness
 }
 
 /** One part of a window bar: `series` picks the chart colour, none the neutral one. */
@@ -133,4 +153,68 @@ export function requestColumn(step: Pick<ContextPanelStep, 'sequence' | 'bytes'>
     title,
     values: [bytes.instructions + bytes.skills, bytes.toolSchemas, bytes.user + bytes.assistant, bytes.toolResults],
   }
+}
+
+/** Decomposes session token totals into non-overlapping ShareBar parts (`inputTokens` includes cached input; `outputTokens` includes reasoning). */
+export function tokenShareParts(tokens: NonNullable<InsightsVitals['tokens']>, t: Copy) {
+  const cacheRead = Math.min(tokens.inputTokens, Math.max(0, tokens.cacheReadTokens ?? 0))
+  const cacheWrite = Math.min(Math.max(0, tokens.inputTokens - cacheRead), Math.max(0, tokens.cacheWriteTokens ?? 0))
+  const uncachedInput = Math.max(0, tokens.inputTokens - cacheRead - cacheWrite)
+  const reasoning = Math.min(tokens.outputTokens, Math.max(0, tokens.reasoningTokens ?? 0))
+  const directOutput = Math.max(0, tokens.outputTokens - reasoning)
+  const hasCache = tokens.cacheReadTokens !== undefined || tokens.cacheWriteTokens !== undefined
+  const parts: Array<{ key: string; label: string; name: string; value: number; series?: number | 'rest' }> = []
+  if (hasCache) {
+    parts.push({ key: 'cacheRead', label: t.cacheRead, name: t.cacheRead, value: cacheRead, series: 0 })
+    if (cacheWrite > 0) parts.push({ key: 'cacheWrite', label: t.cacheWrite, name: t.cacheWrite, value: cacheWrite, series: 1 })
+    parts.push({ key: 'uncachedInput', label: t.uncachedInput, name: t.uncachedInput, value: uncachedInput, series: 3 })
+  } else {
+    parts.push({ key: 'input', label: t.input, name: t.input, value: tokens.inputTokens, series: 3 })
+  }
+  parts.push({ key: 'output', label: t.output, name: t.output, value: directOutput, series: 2 })
+  if (reasoning > 0) parts.push({ key: 'reasoning', label: t.reasoning, name: t.reasoning, value: reasoning, series: 'rest' })
+  return parts.filter(part => part.value > 0)
+}
+
+/** Decomposes turn timing into non-overlapping ShareBar parts (`activeMs` + optional `waitMs`). */
+export function timingShareParts(timing: NonNullable<InsightsVitals['timing']>, t: Copy) {
+  const toolMs = Math.min(timing.activeMs, Math.max(0, timing.toolMs ?? 0))
+  const remainingActive = Math.max(0, timing.activeMs - toolMs)
+  const reasoningMs = Math.min(remainingActive, Math.max(0, timing.reasoningMs ?? 0))
+  const modelMs = Math.max(0, remainingActive - reasoningMs)
+  const waitMs = Math.max(0, timing.waitMs ?? 0)
+  const parts: Array<{ key: string; label: string; name: string; value: number; series?: number | 'rest' }> = []
+  if (modelMs > 0) parts.push({ key: 'model', label: t.modelTime, name: t.modelTime, value: modelMs, series: 0 })
+  if (reasoningMs > 0) parts.push({ key: 'reasoning', label: t.reasoningTime, name: t.reasoningTime, value: reasoningMs, series: 1 })
+  if (toolMs > 0) parts.push({ key: 'tool', label: t.toolExecTime, name: t.toolExecTime, value: toolMs, series: 3 })
+  if (waitMs > 0) parts.push({ key: 'wait', label: t.approvalWaitTime, name: t.approvalWaitTime, value: waitMs, series: 'rest' })
+  return parts
+}
+
+/** Projects step-level window readings into BarChart columns in either Total or Delta view. */
+export function stepColumns(
+  steps: readonly InsightsWindowStep[],
+  mode: 'total' | 'delta',
+  titleFor: (step: InsightsWindowStep) => string,
+) {
+  return steps.map(step => {
+    const used = step.used ?? step.usage?.inputTokens ?? 0
+    if (mode === 'total') {
+      const cached = step.usage?.cacheReadTokens !== undefined ? Math.min(used, Math.max(0, step.usage.cacheReadTokens)) : 0
+      const rest = Math.max(0, used - cached)
+      return {
+        key: String(step.sequence),
+        label: String(step.sequence),
+        title: titleFor(step),
+        values: cached > 0 ? [cached, rest] : [used],
+      }
+    }
+    const delta = step.delta ?? 0
+    return {
+      key: String(step.sequence),
+      label: String(step.sequence),
+      title: titleFor(step),
+      values: [Math.max(0, delta), Math.max(0, -delta)],
+    }
+  })
 }
