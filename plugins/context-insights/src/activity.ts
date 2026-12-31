@@ -1,4 +1,4 @@
-import type { ContextPanelControls, ContextPanelToolCount, PanelNode, PanelReact } from '@latch-code/plugin-sdk'
+import type { ContextPanelControls, ContextPanelToolCount, PanelNode, PanelReact, PanelSetState } from '@latch-code/plugin-sdk'
 import type { Copy, Counted } from './copy.ts'
 import {
   chartColors,
@@ -138,14 +138,21 @@ export function vitalsSection(env: Env, vitals: InsightsVitals | undefined): Pan
   )
 }
 
+export interface StepTimelineState {
+  readonly mode: 'total' | 'delta'
+  readonly setMode: PanelSetState<'total' | 'delta'>
+  readonly pinnedSeq: number | undefined
+  readonly setPinnedSeq: PanelSetState<number | undefined>
+}
+
 export function stepTimelineSection(
   env: Env,
   steps: readonly InsightsWindowStep[] | undefined,
   revealTurn: ((ref: string) => void) | undefined,
+  state: StepTimelineState,
 ): PanelNode {
-  const { h, react, ui, t, fmt, counted } = env
-  const [mode, setMode] = react.useState<'total' | 'delta'>('total')
-  const [pinnedSeq, setPinnedSeq] = react.useState<number>()
+  const { h, ui, t, fmt, counted } = env
+  const { mode, setMode, pinnedSeq, setPinnedSeq } = state
   if (!steps || steps.length < 2) return null
 
   const hasDeltas = steps.some(step => step.delta !== undefined && step.delta !== 0)
@@ -418,14 +425,21 @@ export function toolActivitySection(
   )
 }
 
+export interface CommandsFilterState {
+  readonly statusFilter: 'all' | 'failed' | 'slow'
+  readonly setStatusFilter: PanelSetState<'all' | 'failed' | 'slow'>
+  readonly programFilter: string | undefined
+  readonly setProgramFilter: PanelSetState<string | undefined>
+}
+
 export function commandsSection(
   env: Env,
   commands: InsightsCommands | undefined,
   revealTool: ((ref: string) => void) | undefined,
+  state: CommandsFilterState,
 ): PanelNode {
-  const { h, react, t, fmt, counted } = env
-  const [statusFilter, setStatusFilter] = react.useState<'all' | 'failed' | 'slow'>('all')
-  const [programFilter, setProgramFilter] = react.useState<string>()
+  const { h, t, fmt, counted } = env
+  const { statusFilter, setStatusFilter, programFilter, setProgramFilter } = state
   if (!commands || commands.runs === 0) return null
 
   const activeStatus =
@@ -578,15 +592,22 @@ export function commandsSection(
   )
 }
 
+export interface FilesFilterState {
+  readonly opFilter: 'all' | 'write' | 'read' | 'search'
+  readonly setOpFilter: PanelSetState<'all' | 'write' | 'read' | 'search'>
+  readonly query: string
+  readonly setQuery: PanelSetState<string>
+}
+
 export function filesSection(
   env: Env,
   files: InsightsFiles | undefined,
   revealFile: ((ref: string) => void) | undefined,
   revealTool: ((ref: string) => void) | undefined,
+  state: FilesFilterState,
 ): PanelNode {
-  const { h, react, t, fmt, counted } = env
-  const [opFilter, setOpFilter] = react.useState<'all' | 'write' | 'read' | 'search'>('all')
-  const [query, setQuery] = react.useState('')
+  const { h, t, fmt, counted } = env
+  const { opFilter, setOpFilter, query, setQuery } = state
   if (!files || files.entries.length === 0) return null
 
   const detailedPaths = files.entries.some(entry => entry.fileRef !== undefined || entry.path.includes('/'))

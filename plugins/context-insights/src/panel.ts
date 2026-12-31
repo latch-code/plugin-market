@@ -12,7 +12,10 @@ import {
   subagentsSection,
   toolActivitySection,
   vitalsSection,
+  type CommandsFilterState,
   type Env,
+  type FilesFilterState,
+  type StepTimelineState,
 } from './activity.ts'
 import { copy, type MessagePart } from './copy.ts'
 import {
@@ -370,6 +373,7 @@ function windowHistory(
   revealTurn: ((ref: string) => void) | undefined,
   pinned: string | undefined,
   setPinned: PanelSetState<string | undefined>,
+  stepState: StepTimelineState,
 ): PanelNode {
   const { window: latest, windows, windowSteps, events = [] } = context
   const { h, ui, t, fmt, fragment, counted } = env
@@ -433,7 +437,7 @@ function windowHistory(
         ),
     ),
     vitalsSection(env, context.vitals),
-    stepTimelineSection(env, windowSteps, revealTurn),
+    stepTimelineSection(env, windowSteps, revealTurn, stepState),
     showHistory
       && h(
         'section',
@@ -709,6 +713,20 @@ export default function ContextInsights({
   const { createElement: h, Fragment: fragment } = react
   const [pinned, setPinned] = react.useState<number>()
   const [pinnedWindow, setPinnedWindow] = react.useState<string>()
+  const [stepMode, setStepMode] = react.useState<'total' | 'delta'>('total')
+  const [pinnedStepSeq, setPinnedStepSeq] = react.useState<number>()
+  const [cmdStatusFilter, setCmdStatusFilter] = react.useState<'all' | 'failed' | 'slow'>('all')
+  const [cmdProgramFilter, setCmdProgramFilter] = react.useState<string>()
+  const [fileOpFilter, setFileOpFilter] = react.useState<'all' | 'write' | 'read' | 'search'>('all')
+  const [fileQuery, setFileQuery] = react.useState('')
+  const stepState: StepTimelineState = { mode: stepMode, setMode: setStepMode, pinnedSeq: pinnedStepSeq, setPinnedSeq: setPinnedStepSeq }
+  const cmdState: CommandsFilterState = {
+    statusFilter: cmdStatusFilter,
+    setStatusFilter: setCmdStatusFilter,
+    programFilter: cmdProgramFilter,
+    setProgramFilter: setCmdProgramFilter,
+  }
+  const fileState: FilesFilterState = { opFilter: fileOpFilter, setOpFilter: setFileOpFilter, query: fileQuery, setQuery: setFileQuery }
   const t = copy[locale] ?? copy['zh-CN']
   const fmt = formatters(locale)
   const env: Env = { h, react, ui, t, fmt, fragment, counted: (key, n) => t[key](fmt.number(n), n) }
@@ -735,15 +753,15 @@ export default function ContextInsights({
             fragment,
             null,
             context.loadingOlder && h('p', { className: 'context-loading-note context-span-full' }, t.loadingOlder),
-            showWindows && windowHistory(env, context, revealTurn, pinnedWindow, setPinnedWindow),
+            showWindows && windowHistory(env, context, revealTurn, pinnedWindow, setPinnedWindow, stepState),
             context.steps.length > 0
               ? requestHistory(env, context.steps, revealTurn, revealTool, pinned, setPinned)
               : context.request && latestRequest(env, context.request),
             !showWindows && vitalsSection(env, context.vitals),
             fresh && h('section', null, h('h3', null, t.record), reportTime(env, t.fresh, fresh)),
             toolActivitySection(env, context.tools, context.toolDetails, revealTool),
-            commandsSection(env, context.commands, revealTool),
-            filesSection(env, context.files, revealFile, revealTool),
+            commandsSection(env, context.commands, revealTool, cmdState),
+            filesSection(env, context.files, revealFile, revealTool, fileState),
             subagentsSection(env, context.subagents, revealTool),
           )
         : h('p', null, t.unavailable),

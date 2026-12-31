@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { copy } from '../src/copy.ts'
+import ContextInsights from '../src/panel.ts'
+import type { InsightsContext } from '../src/types.ts'
 import {
   categoryParts,
   formatters,
@@ -146,4 +148,108 @@ test('both locales have the same words, and counted phrases take the plural from
   assert.equal(copy.en.calls('1,000', 1000), '1,000 calls')
   assert.equal(copy.en.retained('1', 1), 'Last request')
   assert.equal(copy['zh-CN'].turn('3', 3), '第 3 轮')
+})
+
+test('ContextInsights keeps hook call order invariant across empty, standard, compaction and harness transitions', () => {
+  const hookSlots: unknown[] = []
+  let cursor = 0
+  let expectedCount: number | undefined
+  const fakeReact = {
+    Fragment: Symbol('Fragment'),
+    createElement: (type: unknown, props: unknown, ...children: unknown[]) => ({ type, props, children }),
+    useState<T>(initial?: T) {
+      const slot = cursor++
+      if (expectedCount === undefined) hookSlots[slot] = initial
+      const set = (next: T | ((prev: T) => T)) => {
+        hookSlots[slot] = typeof next === 'function' ? (next as (prev: T) => T)(hookSlots[slot] as T) : next
+      }
+      return [hookSlots[slot] as T, set] as const
+    },
+  }
+  const stubControl = () => null
+  const fakeUi = {
+    Button: stubControl,
+    Checkbox: stubControl,
+    TextField: stubControl,
+    TextAreaField: stubControl,
+    InlineNotice: stubControl,
+    StatusPill: stubControl,
+    Loading: stubControl,
+    IconButton: stubControl,
+    BarChart: stubControl,
+    LineChart: stubControl,
+    ShareBar: stubControl,
+    Meter: stubControl,
+  }
+  const renderWith = (context: InsightsContext | undefined) => {
+    cursor = 0
+    ContextInsights({
+      react: fakeReact as never,
+      ui: fakeUi as never,
+      locale: 'zh-CN',
+      context: context as never,
+      revealTurn: () => {},
+      revealTool: () => {},
+    })
+    if (expectedCount === undefined) expectedCount = cursor
+    assert.equal(cursor, expectedCount, 'hook count must remain identical on every state transition')
+  }
+
+  // 1. Unavailable / loading context
+  renderWith(undefined)
+
+  // 2. Standard session with request steps and no window section (`showWindows === false`)
+  const standardBase: InsightsContext = {
+    kind: 'standard',
+    steps: [
+      {
+        sequence: 1,
+        at: '2026-11-01T10:00:00Z',
+        userMessages: 1,
+        assistantMessages: 0,
+        toolResults: 0,
+        tools: 4,
+        skills: 1,
+        images: 0,
+        bytes: { instructions: 100, skills: 50, toolSchemas: 200, user: 40, assistant: 0, toolResults: 0 },
+        toolCalls: 1,
+        status: 'completed',
+      },
+    ],
+    windows: [],
+    tools: { total: 0, failures: 0, groups: [] },
+  }
+  renderWith(standardBase)
+
+  // 3. Same component transitions to `showWindows === true` with windowSteps, commands, and files
+  renderWith({
+    kind: 'harness',
+    steps: [],
+    window: { at: '2026-11-01T10:00:10Z', used: 25_000, size: 200_000, source: 'acp' },
+    windows: [{ turn: { number: 1, ref: 'r1' }, window: { at: '2026-11-01T10:00:10Z', used: 25_000, size: 200_000, source: 'acp' } }],
+    windowSteps: [
+      { sequence: 1, at: '2026-11-01T10:00:05Z', used: 20_000, size: 200_000 },
+      { sequence: 2, at: '2026-11-01T10:00:10Z', used: 25_000, size: 200_000, delta: 5_000 },
+    ],
+    tools: { total: 2, failures: 0, groups: [{ name: 'execute', calls: 2, failed: 0, longestMs: 500 }] },
+    commands: {
+      runs: 1,
+      failed: 0,
+      slow: 0,
+      totalMs: 500,
+      longestMs: 500,
+      programs: [{ name: 'git', runs: 1, failed: 0 }],
+      records: [{ status: 'completed', program: 'git', command: 'git status', durationMs: 500, toolRef: 't1' }],
+    },
+    files: {
+      totalFiles: 1,
+      reads: 0,
+      writes: 1,
+      searches: 0,
+      images: 0,
+      addedLines: 4,
+      removedLines: 1,
+      entries: [{ path: 'src/app.ts', ext: 'ts', reads: 0, writes: 1, searches: 0, addedLines: 4, removedLines: 1, fileRef: 'f1' }],
+    },
+  })
 })
